@@ -1,0 +1,2742 @@
+# =====================================================================
+# Analysis code, steps 00-11
+# Set "base_candidates" below to your own folder before running.
+# =====================================================================
+
+options(timeout = 3600, stringsAsFactors = FALSE, scipen = 999)
+suppressWarnings(try(Sys.setlocale("LC_CTYPE", "en_US.UTF-8"), silent = TRUE))
+suppressWarnings(try(Sys.setlocale("LC_CTYPE", "English_United States.utf8"), silent = TRUE))
+
+for (p in c("data.table", "jsonlite", "curl")) {
+  if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+}
+library(data.table)
+library(jsonlite)
+
+`%||%` <- function(a, b) if (is.null(a) || length(a) == 0) b else a
+
+base_candidates <- c("C:/Users/Alper.Tosun/Desktop/cru130",
+                     "C:/Users/autos/OneDrive/Desktop/cru130")
+base <- base_candidates[dir.exists(base_candidates)][1]
+if (is.na(base)) stop("Project base folder not found.")
+proj <- file.path(base, "paper_ecocost")
+out  <- file.path(proj, "output")
+dir.create(out, recursive = TRUE, showWarnings = FALSE)
+cat("Project folder:", proj, "\n")
+
+wcsv <- function(x, name) {
+  data.table::fwrite(x, file.path(out, name), bom = TRUE)
+  cat("  written:", name, "\n")
+}
+
+fix_utf8 <- function(x) {
+  if (!is.character(x)) return(x)
+  bad <- !is.na(x) & !validUTF8(x)
+  if (any(bad)) {
+    conv <- iconv(x[bad], from = "latin1", to = "UTF-8")
+    conv[is.na(conv)] <- iconv(x[bad][is.na(conv)], from = "UTF-8", to = "UTF-8", sub = "")
+    x[bad] <- conv
+  }
+  x
+}
+
+simplify_name <- function(x) {
+  y <- iconv(x, from = "UTF-8", to = "ASCII//TRANSLIT", sub = "")
+  y[is.na(y)] <- x[is.na(y)]
+  tolower(gsub("[^A-Za-z0-9]+", "_", y))
+}
+
+step00_done <- file.exists(file.path(out, "step00_summary.csv"))
+existing_csv <- list.files(proj, pattern = "\\.csv$", full.names = TRUE)
+existing_csv <- existing_csv[file.size(existing_csv) > 1e8]
+if (step00_done && length(existing_csv) > 0) {
+  dest <- existing_csv[which.max(file.size(existing_csv))]
+  cat("step00 already done; using raw file:", dest, "\n")
+} else {
+ds_slug <- "affichage-environnemental-des-vetements"
+api_url <- paste0("https://www.data.gouv.fr/api/1/datasets/", ds_slug, "/")
+
+get_resources <- function() {
+  j <- tryCatch(jsonlite::fromJSON(api_url, simplifyVector = FALSE),
+                error = function(e) { cat("Approach A (API) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(j)) {
+    tf <- tempfile(fileext = ".json")
+    ok <- tryCatch({ curl::curl_download(api_url, tf, quiet = TRUE); TRUE },
+                   error = function(e) { cat("Approach B (API) failed:", conditionMessage(e), "\n"); FALSE })
+    if (ok) j <- jsonlite::fromJSON(tf, simplifyVector = FALSE)
+  }
+  if (is.null(j)) stop("data.gouv API could not be read (both approaches failed).")
+  res <- j$resources
+  data.table(
+    id            = vapply(res, function(r) as.character(r$id %||% NA), ""),
+    title         = vapply(res, function(r) as.character(r$title %||% NA), ""),
+    format        = vapply(res, function(r) tolower(as.character(r$format %||% NA)), ""),
+    filesize_mb   = vapply(res, function(r) round(as.numeric(r$filesize %||% NA) / 1e6, 1), 0),
+    last_modified = vapply(res, function(r) as.character(r$last_modified %||% NA), ""),
+    url           = vapply(res, function(r) as.character(r$url %||% NA), "")
+  )
+}
+
+resources <- get_resources()
+resources[, title := fix_utf8(title)]
+wcsv(resources, "step00_resources.csv")
+print(resources[, .(title, format, filesize_mb, last_modified)])
+
+csv_res <- resources[format %in% c("csv", "csv.gz") | grepl("\\.csv", url, ignore.case = TRUE)]
+if (nrow(csv_res) == 0) stop("CSV resource not found; check step00_resources.csv.")
+main <- csv_res[grepl("gtin", title, ignore.case = TRUE) | grepl("gtin", url, ignore.case = TRUE)]
+if (nrow(main) == 0) main <- csv_res[order(-filesize_mb)]
+main <- main[1]
+cat("\nSelected main file:", main$title, "(", main$filesize_mb, "MB )\n")
+
+fname <- basename(sub("\\?.*$", "", main$url))
+if (!grepl("\\.csv(\\.gz)?$", fname, ignore.case = TRUE)) fname <- "cout_environnemental_gtin.csv"
+dest <- file.path(proj, fname)
+
+download_main <- function(url, dest, expected_mb) {
+  part <- paste0(dest, ".part")
+  if (file.exists(part)) unlink(part)
+  okA <- tryCatch({
+    utils::download.file(url, part, mode = "wb", method = "libcurl", quiet = FALSE)
+    TRUE
+  }, error = function(e) { cat("Approach A (download) failed:", conditionMessage(e), "\n"); FALSE })
+  if (!okA) {
+    if (file.exists(part)) unlink(part)
+    okB <- tryCatch({ curl::curl_download(url, part, quiet = FALSE); TRUE },
+                    error = function(e) { cat("Approach B (download) failed:", conditionMessage(e), "\n"); FALSE })
+    if (!okB) stop("File could not be downloaded.")
+  }
+  got_mb <- file.size(part) / 1e6
+  cat("Downloaded size:", round(got_mb, 1), "MB (expected ~", expected_mb, "MB)\n")
+  if (!is.na(expected_mb) && got_mb < 0.9 * expected_mb)
+    warning("File smaller than expected; download may be incomplete.")
+  file.rename(part, dest)
+}
+
+if (file.exists(dest) && file.size(dest) > 1e6) {
+  cat("File already exists, download skipped:", dest, "\n")
+} else {
+  download_main(main$url, dest, main$filesize_mb)
+}
+
+}
+
+read_main <- function(path) {
+  d <- tryCatch(data.table::fread(path, encoding = "UTF-8", na.strings = c("", "NA", "null"),
+                                  showProgress = TRUE),
+                error = function(e) { cat("Approach A (read) failed:", conditionMessage(e), "\n"); NULL })
+  if (!is.null(d) && ncol(d) > 1) return(d)
+  for (s in c(";", ",", "\t", "|")) {
+    d <- tryCatch(data.table::fread(path, sep = s, encoding = "UTF-8", quote = "\"",
+                                    na.strings = c("", "NA", "null"), fill = TRUE),
+                  error = function(e) NULL)
+    if (!is.null(d) && ncol(d) > 1) { cat("Read with approach B, separator:", s, "\n"); return(d) }
+  }
+  stop("CSV could not be read.")
+}
+
+dt <- read_main(dest)
+setnames(dt, fix_utf8(names(dt)))
+chr_cols <- names(dt)[vapply(dt, is.character, logical(1))]
+for (cc in chr_cols) set(dt, j = cc, value = fix_utf8(dt[[cc]]))
+cat("\nRows:", nrow(dt), " Column:", ncol(dt), "\n")
+
+if (!step00_done) {
+wcsv(head(dt, 50), "step00_head.csv")
+
+example_vals <- function(x) {
+  u <- unique(x[!is.na(x)])
+  u <- head(u, 3)
+  substr(paste(u, collapse = " | "), 1, 120)
+}
+prof <- rbindlist(lapply(names(dt), function(v) {
+  x <- dt[[v]]
+  data.table(column   = v,
+             simple   = simplify_name(v),
+             class    = class(x)[1],
+             n_na     = sum(is.na(x)),
+             share_na = round(mean(is.na(x)), 4),
+             n_unique = uniqueN(x),
+             examples = example_vals(x))
+}))
+wcsv(prof, "step00_columns.csv")
+
+sn <- prof$simple
+find_role <- function(patterns, numeric_only = FALSE, exclude = NULL) {
+  hit <- character(0)
+  for (p in patterns) hit <- c(hit, prof$column[grepl(p, sn)])
+  hit <- unique(hit)
+  if (!is.null(exclude)) hit <- hit[!grepl(exclude, simplify_name(hit))]
+  if (numeric_only) {
+    isnum <- vapply(hit, function(h) {
+      x <- dt[[h]]
+      if (is.numeric(x)) return(TRUE)
+      y <- suppressWarnings(as.numeric(gsub(",", ".", head(x[!is.na(x)], 1000))))
+      length(y) > 0 && mean(!is.na(y)) > 0.9
+    }, logical(1))
+    hit <- hit[isnum]
+  }
+  hit
+}
+
+roles <- list(
+  gtin       = find_role(c("gtin", "ean")),
+  date       = find_role(c("date")),
+  declarant  = find_role(c("nature", "juridique", "declarant", "declar")),
+  brand      = find_role(c("marque", "brand", "enseigne")),
+  category   = find_role(c("categor", "type_de_produit", "produit", "product", "type")),
+  cost       = find_role(c("^score$", "cout_environnemental$", "cout_environnemental", "^cout", "cost", "impact"),
+                         numeric_only = TRUE, exclude = "100|durab|par_"),
+  cost100    = find_role(c("score_standardise", "100g", "100_g", "100"), numeric_only = TRUE),
+  durability = find_role(c("durab")),
+  version    = find_role(c("version", "methodolog", "method")),
+  weight     = find_role(c("masse", "poids", "mass", "weight"), numeric_only = TRUE),
+  country    = find_role(c("pays", "country", "origine")),
+  material   = find_role(c("matiere", "material", "fibre", "fiber"))
+)
+mapping <- rbindlist(lapply(names(roles), function(r)
+  data.table(role = r,
+             chosen = roles[[r]][1] %||% NA_character_,
+             all_candidates = paste(roles[[r]], collapse = " | "))))
+wcsv(mapping, "step00_mapping.csv")
+print(mapping)
+
+pick <- function(r) { v <- roles[[r]]; if (length(v)) v[1] else NA_character_ }
+c_gtin <- pick("gtin"); c_date <- pick("date"); c_decl <- pick("declarant")
+c_brand <- pick("brand"); c_cat <- pick("category"); c_cost <- pick("cost")
+c_c100 <- pick("cost100"); c_ver <- pick("version")
+
+to_num <- function(x) if (is.numeric(x)) x else suppressWarnings(as.numeric(gsub(",", ".", x)))
+q <- function(x, p) as.numeric(quantile(x, p, na.rm = TRUE, names = FALSE))
+cost_stats <- function(x) list(n = sum(!is.na(x)), mean = mean(x, na.rm = TRUE),
+                               median = q(x, .5), p10 = q(x, .1), p90 = q(x, .9))
+
+summ <- data.table(item = c("rows", "cols", "file_mb", "resource_last_modified"),
+                   value = c(nrow(dt), ncol(dt), round(file.size(dest) / 1e6, 1), main$last_modified))
+
+if (!is.na(c_gtin)) {
+  g <- as.character(dt[[c_gtin]])
+  per_gtin <- table(table(g))
+  summ <- rbind(summ, data.table(
+    item  = c("unique_gtin", "gtin_with_1_row", "gtin_with_2plus_rows", "gtin_missing"),
+    value = c(uniqueN(g[!is.na(g)]),
+              sum(per_gtin[names(per_gtin) == "1"]),
+              sum(per_gtin[names(per_gtin) != "1"]),
+              sum(is.na(g)))))
+  g13 <- gsub("[^0-9]", "", g)
+  pref <- data.table(prefix7 = substr(g13, 1, 7))[nchar(prefix7) == 7, .N, by = prefix7][order(-N)]
+  summ <- rbind(summ, data.table(item = "unique_gtin_prefix7", value = nrow(pref)))
+  wcsv(head(pref, 200), "step00_gtin_prefix.csv")
+}
+
+if (!is.na(c_decl)) {
+  decl <- dt[, .N, by = .(declarant = get(c_decl))][order(-N)]
+  decl[, share := round(N / sum(N), 4)]
+  wcsv(decl, "step00_declarant.csv")
+}
+
+if (!is.na(c_date)) {
+  d <- as.IDate(substr(as.character(dt[[c_date]]), 1, 10))
+  if (mean(is.na(d)) > 0.5) d <- as.IDate(as.character(dt[[c_date]]), format = "%d/%m/%Y")
+  dt[, .month := format(d, "%Y-%m")]
+  byv <- if (!is.na(c_decl)) c(".month", c_decl) else ".month"
+  mon <- dt[, .N, by = byv][order(.month)]
+  setnames(mon, ".month", "month")
+  wcsv(mon, "step00_monthly.csv")
+  summ <- rbind(summ, data.table(item = c("date_min", "date_max", "date_na_share"),
+                                 value = c(as.character(min(d, na.rm = TRUE)),
+                                           as.character(max(d, na.rm = TRUE)),
+                                           round(mean(is.na(d)), 4))))
+}
+
+if (!is.na(c_cost)) {
+  dt[, .cost := to_num(get(c_cost))]
+  if (!is.na(c_c100)) dt[, .cost100 := to_num(get(c_c100))] else dt[, .cost100 := NA_real_]
+  grp <- if (!is.na(c_decl)) c_decl else NULL
+  cbd <- dt[, c(lapply(cost_stats(.cost), round, 2),
+                list(median_cost100 = round(q(.cost100, .5), 2))), by = grp]
+  wcsv(cbd, "step00_cost_by_declarant.csv")
+
+  if (!is.na(c_cat)) {
+    topcat <- dt[, .N, by = .(cat = get(c_cat))][order(-N)][1:min(.N, 25), cat]
+    grp2 <- c(c_cat, grp)
+    cbc <- dt[get(c_cat) %in% topcat,
+              c(lapply(cost_stats(.cost), round, 2),
+                list(median_cost100 = round(q(.cost100, .5), 2))), by = grp2][order(get(c_cat))]
+    wcsv(cbc, "step00_cost_by_category.csv")
+  }
+}
+
+if (!is.na(c_brand)) {
+  byb <- if (!is.na(c_decl)) c(c_brand, c_decl) else c_brand
+  br <- dt[, .N, by = byb][order(-N)]
+  summ <- rbind(summ, data.table(item = "unique_brand", value = uniqueN(dt[[c_brand]])))
+  wcsv(head(br, 300), "step00_brand.csv")
+}
+
+if (!is.na(c_ver)) {
+  wcsv(dt[, .N, by = .(version = get(c_ver))][order(-N)], "step00_version.csv")
+}
+
+wcsv(summ, "step00_summary.csv")
+}
+cat("\nstep00 done.\n")
+
+# ---------------------------------------------------------------------
+# step01: score formula check, coefficient distribution, product models, cleaning
+# ---------------------------------------------------------------------
+cat("\n===== step01 starting =====\n")
+to_num <- function(x) if (is.numeric(x)) x else suppressWarnings(as.numeric(gsub(",", ".", x)))
+q <- function(x, p) as.numeric(quantile(x, p, na.rm = TRUE, names = FALSE))
+
+sn_all <- simplify_name(names(dt))
+col_of <- function(simple, required = TRUE) {
+  i <- which(sn_all == simple)
+  if (!length(i)) i <- grep(simple, sn_all)
+  if (!length(i)) { if (required) stop("Column not found: ", simple) else return(NA_character_) }
+  names(dt)[i[1]]
+}
+c_gtin  <- col_of("gtin");              c_brand <- col_of("marque")
+c_cat   <- col_of("categorie");         c_ref   <- col_of("reference_interne", FALSE)
+c_score <- col_of("score");             c_sstd  <- col_of("score_standardise")
+c_dur   <- col_of("durabilite");        c_date  <- col_of("date_de_creation")
+lc_cols   <- names(dt)[grepl("^cycle_de_vie_", sn_all)]
+comp_cols <- names(dt)[grepl("^impact_complement", sn_all)]
+cat("Life cycle columns:", length(lc_cols), " Complement columns:", length(comp_cols), "\n")
+
+w <- data.table(
+  gtin      = as.character(dt[[c_gtin]]),
+  brand     = as.character(dt[[c_brand]]),
+  cat       = as.character(dt[[c_cat]]),
+  ref       = if (!is.na(c_ref)) as.character(dt[[c_ref]]) else NA_character_,
+  score     = to_num(dt[[c_score]]),
+  score_std = to_num(dt[[c_sstd]]),
+  dur       = to_num(dt[[c_dur]]),
+  date      = as.IDate(substr(as.character(dt[[c_date]]), 1, 10))
+)
+w[, lc_sum   := Reduce(`+`, lapply(lc_cols,   function(v) to_num(dt[[v]])))]
+w[, comp_sum := if (length(comp_cols)) Reduce(`+`, lapply(comp_cols, function(v) to_num(dt[[v]]))) else 0]
+w[, neg_any  := Reduce(`|`, lapply(lc_cols, function(v) to_num(dt[[v]]) < -1e-6))]
+
+w[, ratio_lc   := score * dur / lc_sum]
+w[, ratio_lcc  := score * dur / (lc_sum + comp_sum)]
+w[, ratio_nodur := score / lc_sum]
+fchk <- rbindlist(lapply(c("ratio_lc", "ratio_lcc", "ratio_nodur"), function(v) {
+  x <- w[[v]]
+  data.table(formula = v,
+             share_within_0.1pct = round(mean(abs(x - 1) < 0.001, na.rm = TRUE), 4),
+             share_within_1pct   = round(mean(abs(x - 1) < 0.01,  na.rm = TRUE), 4),
+             median = round(q(x, .5), 5), p01 = round(q(x, .01), 5), p99 = round(q(x, .99), 5))
+}))
+wcsv(fchk, "step01_formula_check.csv")
+print(fchk)
+
+negtab <- rbindlist(lapply(lc_cols, function(v) {
+  x <- to_num(dt[[v]])
+  data.table(column = v, n_negative = sum(x < -1e-6, na.rm = TRUE),
+             min = round(min(x, na.rm = TRUE), 2), median = round(q(x, .5), 2))
+}))
+wcsv(negtab, "step01_negative_components.csv")
+
+w[, mass_g := 100 * score / score_std]
+
+w[, gd := gsub("[^0-9]", "", gtin)]
+w[, glen := nchar(gd)]
+w[, len_ok := glen %in% c(8L, 12L, 13L, 14L)]
+pad14 <- function(x) paste0(strrep("0", pmax(0, 14 - nchar(x))), x)
+check_A <- function(g) {
+  p <- pad14(g)
+  d <- vapply(1:14, function(k) as.integer(substr(p, k, k)), integer(length(p)))
+  if (is.null(dim(d))) d <- matrix(d, nrow = 1)
+  wts <- rep(c(3L, 1L), length.out = 13)
+  s <- as.integer(d[, 1:13, drop = FALSE] %*% wts)
+  ((10L - s %% 10L) %% 10L) == d[, 14]
+}
+check_B <- function(g) vapply(g, function(x) {
+  p <- pad14(x); dd <- as.integer(strsplit(p, "")[[1]])
+  s <- sum(dd[1:13] * rep(c(3L, 1L), length.out = 13))
+  ((10L - s %% 10L) %% 10L) == dd[14]
+}, logical(1), USE.NAMES = FALSE)
+w[, check_ok := FALSE]
+idx <- which(w$len_ok)
+ck <- tryCatch(check_A(w$gd[idx]),
+               error = function(e) { cat("Approach A (GTIN check) failed:", conditionMessage(e), "\n"); NULL })
+if (is.null(ck)) ck <- check_B(w$gd[idx])
+w[idx, check_ok := ck]
+w[, restricted := len_ok & grepl("^0*2", gd) & glen >= 12]
+w[, dummy := grepl("^0*1234567", gd) | grepl("^(\\d)\\1{6,}", gd, perl = TRUE)]
+w[, test_ref := grepl("\\btest\\b", ref, ignore.case = TRUE) | brand %in% c("[ND]", "")]
+
+dmin_theory <- 0.67; dmax_theory <- 1.45
+w[, dur_out  := is.na(dur) | dur < dmin_theory - 1e-6 | dur > dmax_theory + 1e-6]
+w[, score_bad := is.na(score) | score <= 0 | is.na(score_std) | score_std <= 0]
+w[, mass_odd := is.na(mass_g) | mass_g < 20 | mass_g > 5000]
+
+w[, keep := len_ok & !dummy & !test_ref & !score_bad & !dur_out]
+
+flags <- data.table(
+  flag = c("all_rows", "gtin_length_bad", "gtin_checkdigit_bad", "gtin_restricted_prefix",
+           "gtin_dummy", "test_or_ND", "score_bad", "durability_out_of_range",
+           "negative_component", "mass_odd", "keep"),
+  n = c(nrow(w), sum(!w$len_ok), sum(w$len_ok & !w$check_ok), sum(w$restricted),
+        sum(w$dummy), sum(w$test_ref), sum(w$score_bad), sum(w$dur_out),
+        sum(w$neg_any, na.rm = TRUE), sum(w$mass_odd), sum(w$keep)))
+flags[, share := round(n / nrow(w), 4)]
+wcsv(flags, "step01_flags.csv")
+print(flags)
+
+w[, sig := paste(brand, cat, round(score, 6), round(dur, 4), round(lc_sum, 4), sep = "|")]
+w[, refkey := paste(brand, cat, ref, sep = "|")]
+wk <- w[keep == TRUE]
+m <- wk[, .(n_gtin = .N, brand = brand[1], cat = cat[1], score = score[1],
+            score_std = median(score_std), dur = dur[1], lc_sum = lc_sum[1],
+            mass_g = median(mass_g), first_date = min(date, na.rm = TRUE)), by = sig]
+m[, intensity := 100 * lc_sum / mass_g]
+
+msum <- data.table(
+  item = c("gtin_keep", "models_sig", "models_refkey", "gtin_per_model_median",
+           "gtin_per_model_p90", "gtin_per_model_max", "models_single_gtin_share"),
+  value = c(nrow(wk), nrow(m), uniqueN(wk$refkey), q(m$n_gtin, .5), q(m$n_gtin, .9),
+            max(m$n_gtin), round(mean(m$n_gtin == 1), 4)))
+wcsv(msum, "step01_models_summary.csv")
+
+cap <- max(wk$dur); flo <- min(wk$dur); eps <- 1e-6
+dist <- merge(
+  wk[, .(n_gtin = .N), by = .(dur = round(dur, 2))],
+  m[,  .(n_model = .N), by = .(dur = round(dur, 2))], by = "dur", all = TRUE)
+setnafill(dist, fill = 0, cols = c("n_gtin", "n_model"))
+dist[, share_gtin := round(n_gtin / sum(n_gtin), 5)]
+dist[, share_model := round(n_model / sum(n_model), 5)]
+wcsv(dist[order(dur)], "step01_durability_dist.csv")
+
+topval <- m[, .N, by = .(dur_exact = round(dur, 4))][order(-N)][1:min(.N, 40)]
+topval[, share := round(N / nrow(m), 5)]
+wcsv(topval, "step01_durability_top_values.csv")
+
+bshare <- function(x) list(
+  n = length(x),
+  share_cap   = round(mean(x >= cap - eps), 4),
+  share_floor = round(mean(x <= flo + eps), 4),
+  share_one   = round(mean(abs(x - 1) < eps), 4),
+  share_near_cap_below = round(mean(x < cap - eps & x >= cap - 0.05), 4),
+  median = round(q(x, .5), 3), mean = round(mean(x), 3),
+  mean_reduction_vs1 = round(mean(1 - 1 / x), 4))
+
+summ1 <- rbind(
+  data.table(level = "gtin",  as.data.table(bshare(wk$dur))),
+  data.table(level = "model", as.data.table(bshare(m$dur))))
+summ1[, `:=`(cap = cap, floor = flo)]
+wcsv(summ1, "step01_durability_summary.csv")
+print(summ1)
+
+byb <- m[, c(list(n_gtin = sum(n_gtin)), bshare(dur),
+             list(median_score_std = round(q(score_std, .5), 1))), by = brand][order(-n_gtin)]
+setnames(byb, "n", "n_model")
+wcsv(byb, "step01_durability_by_brand.csv")
+
+byc <- m[, c(list(n_gtin = sum(n_gtin)), bshare(dur),
+             list(median_score = round(q(score, .5), 1),
+                  p10_score = round(q(score, .1), 1), p90_score = round(q(score, .9), 1),
+                  median_score_std = round(q(score_std, .5), 1),
+                  median_mass_g = round(q(mass_g, .5), 0))), by = cat][order(-n_gtin)]
+setnames(byc, "n", "n_model")
+wcsv(byc, "step01_by_category.csv")
+
+m[, month := format(first_date, "%Y-%m")]
+bym <- m[, c(list(n_gtin = sum(n_gtin)), bshare(dur),
+             list(median_score_std = round(q(score_std, .5), 1),
+                  n_brand = uniqueN(brand))), by = month][order(month)]
+setnames(bym, "n", "n_model")
+wcsv(bym, "step01_by_month.csv")
+
+m[, int_dec := cut(intensity, breaks = unique(q(intensity, seq(0, 1, .1))),
+                   include.lowest = TRUE, labels = FALSE)]
+byi <- m[!is.na(int_dec), c(list(int_min = round(min(intensity), 1),
+                                 int_max = round(max(intensity), 1)),
+                            bshare(dur)), by = int_dec][order(int_dec)]
+wcsv(byi, "step01_cap_by_intensity_decile.csv")
+
+bybc <- m[, c(list(n_gtin = sum(n_gtin)), bshare(dur)), by = .(brand, cat)][n >= 20][order(brand, cat)]
+setnames(bybc, "n", "n_model")
+wcsv(bybc, "step01_durability_brand_category.csv")
+
+cat("\nstep01 done. Output folder:", out, "\n")
+
+# ---------------------------------------------------------------------
+# step02: variance decomposition, rank changes, brand entry
+# ---------------------------------------------------------------------
+cat("\n===== step02 starting =====\n")
+B_BOOT <- 1000
+N_PAIRS <- 1e6
+set.seed(2026)
+
+d <- m[is.finite(score) & is.finite(lc_sum) & is.finite(mass_g) &
+       score > 0 & lc_sum > 0 & mass_g > 0 & dur > 0]
+d[, `:=`(ly     = log(score),
+         lsstd  = log(intensity / dur),
+         lmass  = log(mass_g),
+         lint   = log(intensity),
+         nld    = -log(dur))]
+d[, lphys := lmass + lint]
+cat("step02 analysis models:", nrow(d), "\n")
+
+wmean <- function(x, w) sum(w * x) / sum(w)
+wcov  <- function(x, y, w) { mx <- wmean(x, w); my <- wmean(y, w); sum(w * (x - mx) * (y - my)) / sum(w) }
+
+cs_decomp <- function(dd, y, comps, w) {
+  vy <- wcov(dd[[y]], dd[[y]], w)
+  out <- data.table(var_y = vy, n = nrow(dd))
+  for (k in comps) out[, (paste0("share_", k)) := wcov(dd[[k]], dd[[y]], w) / vy]
+  out
+}
+demean_by <- function(dd, cols, by, wcol) {
+  x <- copy(dd)
+  for (cc in cols) x[, (cc) := get(cc) - sum(get(wcol) * get(cc)) / sum(get(wcol)), by = by]
+  x
+}
+
+d[, w_model := 1]; d[, w_gtin := as.numeric(n_gtin)]
+step02_done <- file.exists(file.path(out, "step02_dur_spikes_brands.csv"))
+if (step02_done) cat("step02 outputs found; step02 analyses skipped.\n")
+if (!step02_done) {
+targets <- list(score = list(y = "ly",    comps = c("lmass", "lint", "nld")),
+                score_std = list(y = "lsstd", comps = c("lint", "nld")))
+
+dec_rows <- list()
+for (tg in names(targets)) {
+  y <- targets[[tg]]$y; cp <- targets[[tg]]$comps; allc <- c(y, cp)
+  for (wc in c("w_model", "w_gtin")) {
+    dw <- demean_by(d, allc, "cat", wc)
+    dec_rows[[length(dec_rows) + 1]] <- data.table(target = tg, weight = wc, scope = "total",
+                                                   cs_decomp(d, y, cp, d[[wc]]))
+    dec_rows[[length(dec_rows) + 1]] <- data.table(target = tg, weight = wc, scope = "within_category",
+                                                   cs_decomp(dw, y, cp, dw[[wc]]))
+    for (cc in sort(unique(d$cat))) {
+      sub <- d[cat == cc]
+      dec_rows[[length(dec_rows) + 1]] <- data.table(target = tg, weight = wc, scope = paste0("cat: ", cc),
+                                                     cs_decomp(sub, y, cp, sub[[wc]]))
+    }
+  }
+}
+dec <- rbindlist(dec_rows, fill = TRUE)
+num <- names(dec)[vapply(dec, is.numeric, logical(1))]
+dec[, (num) := lapply(.SD, round, 4), .SDcols = num]
+wcsv(dec, "step02_decomp.csv")
+print(dec[scope %in% c("total", "within_category")])
+
+brands <- unique(d$brand)
+idx_by_brand <- split(seq_len(nrow(d)), d$brand)
+boot_one <- function() {
+  bs <- sample(brands, length(brands), replace = TRUE)
+  ii <- unlist(idx_by_brand[bs], use.names = FALSE)
+  x <- d[ii, .(cat, ly, lsstd, lmass, lint, nld)]
+  x <- demean_by(x[, w := 1], c("ly", "lsstd", "lmass", "lint", "nld"), "cat", "w")
+  c(score_nld     = wcov(x$nld, x$ly, x$w)    / wcov(x$ly, x$ly, x$w),
+    score_lint    = wcov(x$lint, x$ly, x$w)   / wcov(x$ly, x$ly, x$w),
+    score_lmass   = wcov(x$lmass, x$ly, x$w)  / wcov(x$ly, x$ly, x$w),
+    sstd_nld      = wcov(x$nld, x$lsstd, x$w) / wcov(x$lsstd, x$lsstd, x$w),
+    sstd_lint     = wcov(x$lint, x$lsstd, x$w)/ wcov(x$lsstd, x$lsstd, x$w))
+}
+bt <- tryCatch(t(replicate(B_BOOT, boot_one())),
+               error = function(e) { cat("Approach A (bootstrap) failed:", conditionMessage(e), "\n"); NULL })
+if (is.null(bt)) {
+  bt <- matrix(NA_real_, B_BOOT, 5)
+  for (b in seq_len(B_BOOT)) bt[b, ] <- boot_one()
+  colnames(bt) <- c("score_nld", "score_lint", "score_lmass", "sstd_nld", "sstd_lint")
+}
+bci <- data.table(quantity = colnames(bt),
+                  mean = round(colMeans(bt), 4),
+                  ci_low = round(apply(bt, 2, quantile, 0.025), 4),
+                  ci_high = round(apply(bt, 2, quantile, 0.975), 4),
+                  B = B_BOOT)
+wcsv(bci, "step02_decomp_bootstrap.csv")
+print(bci)
+
+r2_cell <- function(y, g) { mu <- ave(y, g); 1 - sum((y - mu)^2) / sum((y - mean(y))^2) }
+r2_twoway_B <- function(y, f1, f2, iter = 200, tol = 1e-10) {
+  r <- y - mean(y)
+  for (it in 1:iter) {
+    old <- r
+    r <- r - ave(r, f1); r <- r - ave(r, f2)
+    if (max(abs(r - old)) < tol) break
+  }
+  1 - sum(r^2) / sum((y - mean(y))^2)
+}
+r2_twoway <- function(y, f1, f2) {
+  if (requireNamespace("fixest", quietly = TRUE)) {
+    out <- tryCatch({
+      dd <- data.frame(y = y, f1 = f1, f2 = f2)
+      fit <- fixest::feols(y ~ 1 | f1 + f2, data = dd, warn = FALSE, notes = FALSE)
+      as.numeric(fixest::r2(fit, "r2"))
+    }, error = function(e) { cat("Approach A (fixest) failed:", conditionMessage(e), "\n"); NA_real_ })
+    if (!is.na(out)) return(out)
+  }
+  r2_twoway_B(y, f1, f2)
+}
+r2tab <- rbindlist(lapply(c("nld", "lint", "lsstd", "ly"), function(v) {
+  y <- d[[v]]
+  data.table(variable = v,
+             r2_category = round(r2_cell(y, d$cat), 4),
+             r2_brand = round(r2_cell(y, d$brand), 4),
+             r2_category_plus_brand = round(r2_twoway(y, d$cat, d$brand), 4),
+             r2_brand_x_category = round(r2_cell(y, paste(d$brand, d$cat)), 4))
+}))
+wcsv(r2tab, "step02_fe_r2.csv")
+print(r2tab)
+
+pair_rev <- function(sub, a, b) {
+  n <- nrow(sub); if (n < 3) return(NULL)
+  i <- sample.int(n, N_PAIRS, replace = TRUE); j <- sample.int(n, N_PAIRS, replace = TRUE)
+  ok <- i != j
+  da <- sub[[a]][i] - sub[[a]][j]; db <- sub[[b]][i] - sub[[b]][j]
+  ok <- ok & da != 0 & db != 0
+  cross <- ok & sub$brand[i] != sub$brand[j]
+  same  <- ok & sub$brand[i] == sub$brand[j]
+  rev <- (da * db) < 0
+  list(n_models = n,
+       reversal_all = round(mean(rev[ok]), 4),
+       reversal_cross_brand = round(mean(rev[cross]), 4),
+       reversal_same_brand = round(if (any(same)) mean(rev[same]) else NA_real_, 4),
+       share_cross_pairs = round(mean(cross[ok]), 4))
+}
+d[, lc_cf := lc_sum]
+d[, sstd_cf := intensity]
+d[, sstd := intensity / dur]
+rk <- rbindlist(lapply(sort(unique(d$cat)), function(cc) {
+  sub <- d[cat == cc]
+  a1 <- pair_rev(sub, "score", "lc_cf"); a2 <- pair_rev(sub, "sstd", "sstd_cf")
+  tau_fun <- function(x, y) {
+    if (requireNamespace("pcaPP", quietly = TRUE))
+      tryCatch(pcaPP::cor.fk(x, y), error = function(e) NA_real_) else NA_real_
+  }
+  t1 <- tau_fun(sub$score, sub$lc_cf); t2 <- tau_fun(sub$sstd, sub$sstd_cf)
+  if (is.na(t1)) t1 <- 1 - 2 * a1$reversal_all
+  if (is.na(t2)) t2 <- 1 - 2 * a2$reversal_all
+  qa <- function(x) cut(frank(x, ties.method = "average") / length(x), c(0, .2, .4, .6, .8, 1), labels = FALSE)
+  q1 <- qa(sub$sstd); q0 <- qa(sub$sstd_cf)
+  data.table(cat = cc, n_models = nrow(sub),
+             score_reversal_all = a1$reversal_all, score_reversal_cross_brand = a1$reversal_cross_brand,
+             score_kendall_tau = round(t1, 4),
+             sstd_reversal_all = a2$reversal_all, sstd_reversal_cross_brand = a2$reversal_cross_brand,
+             sstd_reversal_same_brand = a2$reversal_same_brand,
+             sstd_kendall_tau = round(t2, 4),
+             sstd_share_quintile_changed = round(mean(q1 != q0), 4),
+             sstd_share_left_worst_quintile = round(mean(q0 == 5 & q1 != 5) / mean(q0 == 5), 4),
+             sstd_share_left_best_quintile  = round(mean(q0 == 1 & q1 != 1) / mean(q0 == 1), 4))
+}))
+wcsv(rk, "step02_rank_change_by_category.csv")
+print(rk)
+
+brk <- d[, .(n_model = .N, med_sstd = median(sstd), med_sstd_cf = median(sstd_cf),
+             dur = median(dur)), by = .(cat, brand)][n_model >= 10]
+brk[, `:=`(rank_actual = frank(med_sstd), rank_cf = frank(med_sstd_cf), n_brands = .N), by = cat]
+brk[, rank_shift := rank_actual - rank_cf]
+setorder(brk, cat, rank_shift)
+wcsv(brk, "step02_brand_rank_shift.csv")
+bsum <- brk[, .(n_brands = .N,
+                spearman = round(cor(rank_actual, rank_cf, method = "spearman"), 4),
+                mean_abs_shift = round(mean(abs(rank_shift)), 2),
+                max_abs_shift = max(abs(rank_shift)),
+                share_brands_shift_ge3 = round(mean(abs(rank_shift) >= 3), 4)), by = cat]
+wcsv(bsum, "step02_brand_rank_summary.csv")
+print(bsum)
+
+d[, lint_z := (lint - mean(lint)) / sd(lint), by = cat]
+t0 <- as.IDate("2025-09-26")
+be <- d[, .(n_model = .N, n_gtin = sum(n_gtin),
+            entry_date = min(first_date), median_date = as.IDate(median(as.integer(first_date))), last_date = max(first_date),
+            n_distinct_dates = uniqueN(first_date),
+            share_models_last60d = mean(first_date >= max(d$first_date) - 60),
+            dur_median = median(dur), dur_sd = sd(dur),
+            phys_z_mean = mean(lint_z)), by = brand]
+be[, entry_day := as.integer(entry_date - t0)]
+be[, cap_brand := dur_median >= 1.45 - 1e-6]
+wcsv(be[order(entry_date)], "step02_brand_entry.csv")
+
+cor_safe <- function(x, y) round(suppressWarnings(cor(x, y, method = "spearman", use = "complete.obs")), 4)
+ent_sum <- rbind(
+  data.table(set = "all_brands", n = nrow(be),
+             rho_entry_dur = cor_safe(be$entry_day, be$dur_median),
+             rho_entry_physz = cor_safe(be$entry_day, be$phys_z_mean),
+             rho_dur_physz = cor_safe(be$dur_median, be$phys_z_mean)),
+  data.table(set = "brands_ge20_models", n = nrow(be[n_model >= 20]),
+             rho_entry_dur = cor_safe(be[n_model >= 20]$entry_day, be[n_model >= 20]$dur_median),
+             rho_entry_physz = cor_safe(be[n_model >= 20]$entry_day, be[n_model >= 20]$phys_z_mean),
+             rho_dur_physz = cor_safe(be[n_model >= 20]$dur_median, be[n_model >= 20]$phys_z_mean)))
+wcsv(ent_sum, "step02_entry_correlations.csv")
+print(ent_sum)
+
+be[, entry_q := format(entry_date, "%Y-%m")]
+ent_m <- be[, .(n_brands = .N, n_models = sum(n_model),
+                mean_dur = round(mean(dur_median), 3), share_cap_brands = round(mean(cap_brand), 3),
+                share_floor_brands = round(mean(dur_median <= 0.67 + 1e-6), 3),
+                mean_phys_z = round(mean(phys_z_mean), 3)), by = entry_q][order(entry_q)]
+wcsv(ent_m, "step02_entry_by_month.csv")
+
+spk <- d[, .(n_model = .N), by = .(dur = round(dur, 2), brand)]
+spk[, share_of_value := n_model / sum(n_model), by = dur]
+top_vals <- d[, .N, by = .(dur = round(dur, 2))][order(-N)][1:10, dur]
+spk <- spk[dur %in% top_vals][order(dur, -n_model)][, head(.SD, 15), by = dur]
+spk[, share_of_value := round(share_of_value, 4)]
+wcsv(spk, "step02_dur_spikes_brands.csv")
+
+}
+cat("\nstep02 done. Output folder:", out, "\n")
+
+# ---------------------------------------------------------------------
+# step03: coefficient range sensitivity, corporate-group cluster bootstrap, figures
+# ---------------------------------------------------------------------
+cat("\n===== step03 starting =====\n")
+for (p in c("ggplot2", "lme4")) if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
+if (!requireNamespace("pcaPP", quietly = TRUE)) try(install.packages("pcaPP"), silent = TRUE)
+library(ggplot2)
+set.seed(2026)
+B_BOOT <- 1000; N_PAIRS <- 1e6
+
+d[, sstd := intensity / dur]
+d[, phys := intensity]
+cat_map <- c(boxer_slip_tricote = "Boxers/briefs (knitted)", calecon_tisse = "Boxer shorts (woven)",
+             chaussettes = "Socks", chemise = "Shirts", jean = "Jeans", jupe_robe = "Skirts/dresses",
+             lot_de_produits = "Product bundles", maillot_de_bain = "Swimwear",
+             manteau_veste = "Coats/jackets", pantalon_short = "Trousers/shorts",
+             pull = "Sweaters", t_shirt_polo = "T-shirts/polos")
+d[, cat_key := gsub("^_|_$", "", simplify_name(cat))]
+d[, cat_en := ifelse(cat_key %in% names(cat_map), cat_map[cat_key], cat)]
+cat("Unmatched category:", paste(setdiff(unique(d$cat_key), names(cat_map)), collapse = ", "), "\n")
+
+grp_list <- list(
+  LVMH = c("CELINE", "FENDI FRANCE", "CHRISTIAN DIOR COUTURE", "KENZO", "GIVENCHY", "LOEWE FRANCE",
+           "BERLUTI SA", "LORO PIANA FRANCE", "LE BON MARCHE MAISON ARISTIDE BOUCICAUT", "JEAN PATOU"),
+  KERING = c("BOTTEGA VENETA FRANCE", "YVES SAINT LAURENT", "BALENCIAGA"),
+  BOARDRIDERS_ABG = c("BILLABONG", "QUIKSILVER", "ROXY", "RVCA", "DC SHOES", "ELEMENT", "VOLCOM"),
+  SMCP = c("SANDRO ANDY", "MAJE", "CLAUDIE PIERLOT", "FURSAC"),
+  HELLY_HANSEN = c("HELLY HANSEN AS", "HELLY HANSEN - WORK WEAR"),
+  BEAUMANOIR = c("CACHE-CACHE", "BONOBO", "MORGAN", "BREAL", "LA HALLE"),
+  SYSTEME_U = c("U COLLECTION", "U ESSENTIEL", "U TOUT PETITS", "U OXYGN"),
+  DIM_BRANDS = c("DIM", "PLAYTEX"),
+  VF_CORP = c("NAPAPIJRI", "THE NORTH FACE"),
+  FASHION_CUBE = c("JULES", "BZB"),
+  VICTORIAS_SECRET = c("VICTORIA'S SECRET", "PINK"),
+  WOP = c("WOP", "W.O.P WORLD OF POP"))
+norm_b <- function(x) toupper(gsub("\\s+", " ", trimws(x)))
+grp_tab <- rbindlist(lapply(names(grp_list), function(g) data.table(bkey = norm_b(grp_list[[g]]), group = g)))
+d[, bkey := norm_b(brand)]
+d <- merge(d, grp_tab, by = "bkey", all.x = TRUE, sort = FALSE)
+d[is.na(group), group := paste0("B_", bkey)]
+gchk <- d[!grepl("^B_", group), .(n_model = .N, brands = paste(sort(unique(brand)), collapse = "; ")), by = group]
+wcsv(gchk, "step03_group_map_check.csv")
+cat("Number of groups (clusters):", uniqueN(d$group), " Number of brands:", uniqueN(d$brand), "\n")
+
+f_boot_grp <- file.path(out, "step03_decomp_bootstrap_group.csv")
+if (file.exists(f_boot_grp)) {
+  cat("step03 group bootstrap found; skipped.\n")
+} else {
+  shares_within <- function(x) {
+    x <- copy(x)
+    for (cc in c("ly", "lsstd", "lmass", "lint", "nld")) x[, (cc) := get(cc) - mean(get(cc)), by = cat]
+    v1 <- var(x$ly); v2 <- var(x$lsstd)
+    c(score_nld = cov(x$nld, x$ly) / v1, score_lint = cov(x$lint, x$ly) / v1,
+      score_lmass = cov(x$lmass, x$ly) / v1,
+      sstd_nld = cov(x$nld, x$lsstd) / v2, sstd_lint = cov(x$lint, x$lsstd) / v2)
+  }
+  base_dt <- d[, .(cat, group, ly, lsstd, lmass, lint, nld)]
+  est <- shares_within(base_dt)
+  groups <- unique(base_dt$group)
+  idx_g <- split(seq_len(nrow(base_dt)), base_dt$group)
+  one <- function() {
+    gs <- sample(groups, length(groups), replace = TRUE)
+    shares_within(base_dt[unlist(idx_g[gs], use.names = FALSE)])
+  }
+  bt <- tryCatch(t(replicate(B_BOOT, one())),
+                 error = function(e) { cat("Approach A (group bootstrap) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(bt)) {
+    bt <- matrix(NA_real_, B_BOOT, length(est), dimnames = list(NULL, names(est)))
+    for (b in seq_len(B_BOOT)) bt[b, ] <- one()
+  }
+  bg <- data.table(quantity = names(est), estimate = round(est, 4),
+                   boot_mean = round(colMeans(bt), 4),
+                   ci_low = round(apply(bt, 2, quantile, 0.025), 4),
+                   ci_high = round(apply(bt, 2, quantile, 0.975), 4),
+                   n_clusters = length(groups), B = B_BOOT)
+  wcsv(bg, "step03_decomp_bootstrap_group.csv")
+  print(bg)
+}
+
+step03_done <- file.exists(file.path(out, "step03_varcomp.csv")) &&
+               file.exists(file.path(out, "step03_lambda_path_pooled.csv"))
+if (step03_done) {
+  cat("step03 analyses found; skipped (lambda path read from file).\n")
+  lam_cat  <- fread(file.path(out, "step03_lambda_path_by_category.csv"), encoding = "UTF-8")
+  lam_pool <- fread(file.path(out, "step03_lambda_path_pooled.csv"), encoding = "UTF-8")
+}
+tau_fast <- function(x, y) {
+  if (requireNamespace("pcaPP", quietly = TRUE))
+    tryCatch(pcaPP::cor.fk(x, y), error = function(e) NA_real_) else NA_real_
+}
+cats <- sort(unique(d$cat_en))
+if (!step03_done) {
+tau_fast <- function(x, y) {
+  if (requireNamespace("pcaPP", quietly = TRUE))
+    tryCatch(pcaPP::cor.fk(x, y), error = function(e) NA_real_) else NA_real_
+}
+cats <- sort(unique(d$cat_en))
+pairs_by_cat <- lapply(cats, function(cc) {
+  n <- sum(d$cat_en == cc)
+  i <- sample.int(n, N_PAIRS, replace = TRUE); j <- sample.int(n, N_PAIRS, replace = TRUE)
+  k <- i != j; list(i = i[k], j = j[k])
+}); names(pairs_by_cat) <- cats
+
+scen_metrics <- function(dur_s, label, lambda = NA_real_, lo = NA_real_, hi = NA_real_) {
+  s <- d$intensity / dur_s
+  rows <- rbindlist(lapply(cats, function(cc) {
+    ii <- which(d$cat_en == cc); pr <- pairs_by_cat[[cc]]
+    sc <- s[ii]; ph <- d$phys[ii]; ac <- d$sstd[ii]
+    da <- sc[pr$i] - sc[pr$j]; dp <- ph[pr$i] - ph[pr$j]; dr <- ac[pr$i] - ac[pr$j]
+    ok_p <- da != 0 & dp != 0; ok_r <- da != 0 & dr != 0
+    rev_phys <- mean((da * dp)[ok_p] < 0); rev_act <- mean((da * dr)[ok_r] < 0)
+    t_p <- tau_fast(sc, ph); if (is.na(t_p)) t_p <- 1 - 2 * rev_phys
+    ls <- log(sc); ld <- -log(dur_s[ii])
+    sh <- if (var(ls) > 0) cov(ld, ls) / var(ls) else 0
+    bb <- data.table(brand = d$brand[ii], sc = sc, ph = ph)[, .(n = .N, msc = median(sc), mph = median(ph)), by = brand][n >= 10]
+    bsp <- if (nrow(bb) >= 5) cor(bb$msc, bb$mph, method = "spearman") else NA_real_
+    data.table(cat_en = cc, n = length(ii), tau_vs_physical = t_p,
+               reversal_vs_physical = rev_phys, reversal_vs_actual = rev_act,
+               share_dur = sh, brand_spearman_vs_physical = bsp, n_brands = nrow(bb))
+  }))
+  rows[, `:=`(scenario = label, lambda = lambda, lo = lo, hi = hi)]
+  rows
+}
+
+lam_grid <- seq(0, 1, by = 0.1)
+lam_cat <- rbindlist(lapply(lam_grid, function(l)
+  scen_metrics(d$dur^l, paste0("lambda_", l), lambda = l, lo = min(d$dur)^l, hi = max(d$dur)^l)))
+pool_fun <- function(x) x[, .(tau_vs_physical = weighted.mean(tau_vs_physical, n),
+                              reversal_vs_physical = weighted.mean(reversal_vs_physical, n),
+                              reversal_vs_actual = weighted.mean(reversal_vs_actual, n),
+                              share_dur = weighted.mean(share_dur, n),
+                              brand_spearman_vs_physical = weighted.mean(brand_spearman_vs_physical, n_brands, na.rm = TRUE)),
+                          by = .(scenario, lambda, lo, hi)]
+lam_pool <- pool_fun(lam_cat)
+rnd <- function(x) { nn <- names(x)[vapply(x, is.numeric, logical(1))]; x[, (nn) := lapply(.SD, round, 4), .SDcols = nn]; x }
+wcsv(rnd(copy(lam_cat)), "step03_lambda_path_by_category.csv")
+wcsv(rnd(copy(lam_pool)), "step03_lambda_path_pooled.csv")
+print(rnd(copy(lam_pool)))
+
+rng <- data.table(lo = c(0.67, 0.80, 0.85, 0.90, 0.95, 1.00), hi = c(1.45, 1.25, 1.15, 1.10, 1.05, 1.00))
+rng_cat <- rbindlist(lapply(seq_len(nrow(rng)), function(r)
+  scen_metrics(pmin(pmax(d$dur, rng$lo[r]), rng$hi[r]),
+               sprintf("clip_%.2f_%.2f", rng$lo[r], rng$hi[r]), lo = rng$lo[r], hi = rng$hi[r])))
+rng_pool <- pool_fun(rng_cat)
+wcsv(rnd(copy(rng_cat)), "step03_range_scenarios_by_category.csv")
+wcsv(rnd(copy(rng_pool)), "step03_range_scenarios_pooled.csv")
+print(rnd(copy(rng_pool)))
+
+vc_one <- function(v) {
+  dd <- data.frame(y = d[[v]], cat = d$cat_en, brand = d$brand, bc = paste(d$brand, d$cat_en, sep = "|"))
+  res <- tryCatch({
+    fit <- lme4::lmer(y ~ 1 + (1 | cat) + (1 | brand) + (1 | bc), data = dd, REML = TRUE,
+                      control = lme4::lmerControl(calc.derivs = FALSE))
+    vc <- as.data.frame(lme4::VarCorr(fit))
+    data.table(variable = v, component = vc$grp, variance = vc$vcov, method = "lme4")
+  }, error = function(e) { cat("Approach A (lme4) failed:", v, conditionMessage(e), "\n"); NULL })
+  if (!is.null(res)) return(res)
+  y <- dd$y; m_c <- ave(y, dd$cat); m_bc <- ave(y, dd$bc); m_b <- ave(y - m_c, dd$brand)
+  data.table(variable = v,
+             component = c("cat", "brand", "bc", "Residual"),
+             variance = c(var(m_c), var(m_b), max(var(m_bc - m_c - m_b), 0), var(y - m_bc)),
+             method = "moments")
+}
+vcs <- rbindlist(lapply(c("lsstd", "lint", "nld"), vc_one))
+vcs[, share := round(variance / sum(variance), 4), by = variable]
+vcs[, variance := round(variance, 5)]
+wcsv(vcs, "step03_varcomp.csv")
+print(vcs)
+
+}
+
+save_fig <- function(p, name, w, h) {
+  f <- file.path(out, name)
+  okA <- tryCatch({
+    ggsave(paste0(f, ".png"), p, width = w, height = h, dpi = 1200, units = "in")
+    ggsave(paste0(f, ".tiff"), p, width = w, height = h, dpi = 1200, units = "in", compression = "lzw")
+    pdf_dev <- if (capabilities("cairo")) cairo_pdf else "pdf"
+    ggsave(paste0(f, ".pdf"), p, width = w, height = h, units = "in", device = pdf_dev)
+    TRUE
+  }, error = function(e) { cat("Approach A (ggsave) failed:", conditionMessage(e), "\n"); FALSE })
+  if (!okA) {
+    png(paste0(f, ".png"), width = w, height = h, units = "in", res = 1200); print(p); dev.off()
+    tiff(paste0(f, ".tiff"), width = w, height = h, units = "in", res = 1200, compression = "lzw"); print(p); dev.off()
+    pdf(paste0(f, ".pdf"), width = w, height = h); print(p); dev.off()
+  }
+  cat("  figure written:", name, "(png/tiff/pdf)\n")
+}
+th <- theme_bw(base_size = 10) +
+  theme(panel.grid.minor = element_blank(),
+        panel.spacing = unit(1.4, "lines"),
+        axis.title.x = element_text(margin = margin(t = 10)),
+        axis.title.y = element_text(margin = margin(r = 10)),
+        axis.text.x = element_text(margin = margin(t = 4)),
+        strip.background = element_rect(fill = "grey92"),
+        legend.position = "bottom")
+
+cat("\nstep03 done. Output folder:", out, "\n")
+
+# ---------------------------------------------------------------------
+# step04: cluster bootstrap for rank measures, Table 1
+# ---------------------------------------------------------------------
+cat("\n===== step04 starting =====\n")
+set.seed(2026)
+B_BOOT <- 1000
+scen <- data.table(scenario = c("actual_0.67_1.45", "clip_0.80_1.25", "clip_0.85_1.15", "clip_0.90_1.10", "clip_0.95_1.05"),
+                   lo = c(0.67, 0.80, 0.85, 0.90, 0.95), hi = c(1.45, 1.25, 1.15, 1.10, 1.05))
+MIN_BRANDS <- 10
+
+rank_metrics <- function(x, n_pairs_fallback = 2e5) {
+  res <- list()
+  for (r in seq_len(nrow(scen))) {
+    ds <- pmin(pmax(x$dur, scen$lo[r]), scen$hi[r])
+    s_sc <- x$intensity / ds
+    per <- rbindlist(lapply(split(seq_len(nrow(x)), x$cat_en), function(ii) {
+      sc <- s_sc[ii]; ph <- x$intensity[ii]
+      t <- tau_fast(sc, ph)
+      if (is.na(t)) {
+        i <- sample.int(length(ii), n_pairs_fallback, TRUE); j <- sample.int(length(ii), n_pairs_fallback, TRUE)
+        a <- sc[i] - sc[j]; b <- ph[i] - ph[j]; ok <- i != j & a != 0 & b != 0
+        t <- 1 - 2 * mean((a * b)[ok] < 0)
+      }
+      ls <- log(sc); ld <- -log(ds[ii]); sh <- if (var(ls) > 0) cov(ld, ls) / var(ls) else 0
+      bb <- data.table(b = x$bkey_boot[ii], sc = sc, ph = ph)[, .(n = .N, msc = median(sc), mph = median(ph)), by = b][n >= 10]
+      bsp <- if (nrow(bb) >= MIN_BRANDS) cor(bb$msc, bb$mph, method = "spearman") else NA_real_
+      data.table(n = length(ii), tau = t, rev = (1 - t) / 2, share_dur = sh, bsp = bsp, nb = nrow(bb))
+    }))
+    res[[r]] <- data.table(scenario = scen$scenario[r],
+                           tau_vs_physical = weighted.mean(per$tau, per$n),
+                           discordant_share = weighted.mean(per$rev, per$n),
+                           share_dur = weighted.mean(per$share_dur, per$n),
+                           brand_spearman = weighted.mean(per$bsp, per$nb, na.rm = TRUE))
+  }
+  rbindlist(res)
+}
+
+f_rb <- file.path(out, "step04_rank_bootstrap.csv")
+if (file.exists(f_rb)) {
+  cat("step04 bootstrap found; skipped.\n")
+} else {
+  base4 <- d[, .(cat_en, group, brand, dur, intensity)]
+  base4[, bkey_boot := brand]
+  point <- rank_metrics(base4)
+  groups4 <- unique(base4$group)
+  idx4 <- split(seq_len(nrow(base4)), base4$group)
+  one4 <- function() {
+    gs <- sample(groups4, length(groups4), replace = TRUE)
+    ii <- unlist(idx4[gs], use.names = FALSE)
+    copy_id <- rep(seq_along(gs), times = lengths(idx4[gs]))
+    x <- base4[ii]
+    x[, bkey_boot := paste(brand, copy_id, sep = "#")]
+    m4 <- rank_metrics(x)
+    melt(m4, id.vars = "scenario", variable.name = "metric", value.name = "value")
+  }
+  t0b <- Sys.time()
+  bl <- tryCatch(rbindlist(lapply(seq_len(B_BOOT), function(b) {
+            if (b %% 100 == 0) cat("  bootstrap", b, "/", B_BOOT, "\n")
+            one4()[, rep := b] })),
+          error = function(e) { cat("Approach A (rank bootstrap) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(bl)) {
+    acc <- vector("list", B_BOOT)
+    for (b in seq_len(B_BOOT)) acc[[b]] <- tryCatch(one4()[, rep := b], error = function(e) NULL)
+    bl <- rbindlist(acc)
+  }
+  cat("  bootstrap time (min):", round(as.numeric(difftime(Sys.time(), t0b, units = "mins")), 1), "\n")
+  pl <- melt(point, id.vars = "scenario", variable.name = "metric", value.name = "estimate")
+  ci <- bl[, .(boot_mean = mean(value, na.rm = TRUE),
+               ci_low = quantile(value, 0.025, na.rm = TRUE),
+               ci_high = quantile(value, 0.975, na.rm = TRUE),
+               n_rep = sum(!is.na(value))), by = .(scenario, metric)]
+  rb <- merge(pl, ci, by = c("scenario", "metric"))
+  rb[, `:=`(B = B_BOOT, n_clusters = length(groups4))]
+  nn <- c("estimate", "boot_mean", "ci_low", "ci_high")
+  rb[, (nn) := lapply(.SD, round, 4), .SDcols = nn]
+  rb[, scenario := factor(scenario, levels = scen$scenario)]
+  setorder(rb, metric, scenario)
+  wcsv(rb, "step04_rank_bootstrap.csv")
+  print(rb)
+}
+
+t1 <- d[, .(n_models = .N, n_gtin = sum(n_gtin), n_brands = uniqueN(brand),
+            median_mass_g = round(median(mass_g)),
+            median_phys_per100g = round(median(intensity), 1),
+            median_score_per100g = round(median(sstd), 1),
+            dur_median = round(median(dur), 2),
+            dur_p10 = round(quantile(dur, 0.1), 2), dur_p90 = round(quantile(dur, 0.9), 2),
+            share_dur_cap = round(mean(dur >= 1.45 - 1e-6), 3),
+            share_dur_floor = round(mean(dur <= 0.67 + 1e-6), 3)), by = cat_en][order(-n_models)]
+tot <- d[, .(cat_en = "All categories", n_models = .N, n_gtin = sum(n_gtin), n_brands = uniqueN(brand),
+             median_mass_g = round(median(mass_g)),
+             median_phys_per100g = round(median(intensity), 1),
+             median_score_per100g = round(median(sstd), 1),
+             dur_median = round(median(dur), 2),
+             dur_p10 = round(quantile(dur, 0.1), 2), dur_p90 = round(quantile(dur, 0.9), 2),
+             share_dur_cap = round(mean(dur >= 1.45 - 1e-6), 3),
+             share_dur_floor = round(mean(dur <= 0.67 + 1e-6), 3))]
+t1 <- rbind(t1, tot)
+wcsv(t1, "step04_table1_descriptives.csv")
+print(t1)
+
+cat("\nstep04 done. Output folder:", out, "\n")
+
+# ---------------------------------------------------------------------
+# step05: main and supplementary tables
+# ---------------------------------------------------------------------
+cat("\n===== step05 starting =====\n")
+rd <- function(f) {
+  p <- file.path(out, f)
+  x <- tryCatch(fread(p, encoding = "UTF-8"), error = function(e) NULL)
+  if (is.null(x)) x <- as.data.table(read.csv(p, fileEncoding = "UTF-8-BOM", check.names = FALSE))
+  setnames(x, fix_utf8(names(x)))
+  x
+}
+fmt_ci <- function(e, l, h, k = 2) sprintf(paste0("%.", k, "f [%.", k, "f, %.", k, "f]"), e, l, h)
+to_en <- function(x) { k <- gsub("^_|_$", "", simplify_name(gsub("^cat: ", "", x)))
+                       ifelse(k %in% names(cat_map), cat_map[k], x) }
+
+bg <- rd("step03_decomp_bootstrap_group.csv")
+lab2 <- c(sstd_nld = "Score per 100 g: durability coefficient", sstd_lint = "Score per 100 g: physical impact intensity",
+          score_nld = "Total score: durability coefficient", score_lint = "Total score: physical impact intensity",
+          score_lmass = "Total score: product mass")
+t2a <- bg[, .(panel = "A. Within-category variance shares (covariance split)",
+              row = lab2[quantity], value = fmt_ci(estimate, ci_low, ci_high, 3))]
+t2a <- t2a[match(lab2, row)]
+vc <- rd("step03_varcomp.csv")
+lab_v <- c(lsstd = "Log score per 100 g", lint = "Log physical impact intensity", nld = "Log durability coefficient (negative)")
+lab_c <- c(brand = "Brand", bc = "Brand x category", cat = "Category", Residual = "Product (residual)")
+t2b <- vc[, .(panel = "B. Variance components (multilevel model)",
+              row = paste0(lab_v[variable], ": ", lab_c[component]), value = sprintf("%.3f", share))]
+t2b[, ord1 := match(sub(":.*", "", row), lab_v)][, ord2 := match(sub(".*: ", "", row), lab_c)]
+setorder(t2b, ord1, ord2); t2b[, c("ord1", "ord2") := NULL]
+t2 <- rbind(t2a, t2b)
+wcsv(t2, "step05_table2_decomposition.csv")
+print(t2)
+
+rb <- rd("step04_rank_bootstrap.csv")
+rb[, value := fmt_ci(estimate, ci_low, ci_high, 2)]
+rb[metric %in% c("discordant_share", "share_dur"), value := fmt_ci(100 * estimate, 100 * ci_low, 100 * ci_high, 1)]
+t3 <- dcast(rb, scenario ~ metric, value.var = "value")
+t3[, range := sub("^(actual|clip)_", "", scenario)][, range := sub("_", " to ", range)]
+t3[, ord := match(scenario, c("actual_0.67_1.45", "clip_0.80_1.25", "clip_0.85_1.15", "clip_0.90_1.10", "clip_0.95_1.05"))]
+setorder(t3, ord)
+t3 <- t3[, .(coefficient_range = range, tau_vs_physical, discordant_pairs_pct = discordant_share,
+             durability_variance_share_pct = share_dur, brand_rank_spearman = brand_spearman)]
+wcsv(t3, "step05_table3_range_scenarios.csv")
+print(t3)
+
+dc <- rd("step02_decomp.csv")
+s1a <- dc[weight == "w_model" & grepl("^cat: ", scope),
+          .(cat_en = to_en(scope), target, share_nld)]
+s1a <- dcast(s1a, cat_en ~ target, value.var = "share_nld")
+setnames(s1a, c("score", "score_std"), c("dur_share_total_score", "dur_share_score_per100g"))
+rk <- rd("step02_rank_change_by_category.csv")[, .(cat_en = to_en(cat), n_models, tau = sstd_kendall_tau,
+              discordant = sstd_reversal_all, quintile_changed = sstd_share_quintile_changed,
+              left_worst_quintile = sstd_share_left_worst_quintile)]
+bs <- rd("step02_brand_rank_summary.csv")[, .(cat_en = to_en(cat), n_brands, brand_spearman = spearman,
+              mean_abs_rank_shift = mean_abs_shift, max_abs_rank_shift = max_abs_shift)]
+s1 <- Reduce(function(a, b) merge(a, b, by = "cat_en", all = TRUE), list(rk, s1a, bs))
+setorder(s1, -n_models)
+nn <- names(s1)[vapply(s1, is.double, logical(1))]
+s1[, (nn) := lapply(.SD, round, 3), .SDcols = nn]
+wcsv(s1, "step05_tableS1_by_category.csv")
+print(s1)
+
+fl <- rd("step01_flags.csv"); ms <- rd("step01_models_summary.csv")
+s2 <- rbind(fl[, .(item = flag, value = as.character(n), share = as.character(share))],
+            ms[, .(item, value = as.character(value), share = "")])
+wcsv(s2, "step05_tableS2_cleaning.csv")
+
+br <- rd("step02_brand_rank_shift.csv")[n_brands >= 20]
+br[, cat_en := to_en(cat)]
+s3 <- rbind(br[order(rank_shift)][1:10][, direction := "Improved by coefficient"],
+            br[order(-rank_shift)][1:10][, direction := "Worsened by coefficient"])
+s3 <- s3[, .(direction, cat_en, brand, n_model, dur, rank_physical = rank_cf, rank_displayed = rank_actual,
+             n_brands, rank_shift)]
+wcsv(s3, "step05_tableS3_brand_shifts.csv")
+print(s3)
+
+cat("\nstep05 done. Output folder:", out, "\n")
+
+# ---------------------------------------------------------------------
+# step06: rescaling scenarios, total score, robustness
+# ---------------------------------------------------------------------
+cat("\n===== step06 starting =====\n")
+set.seed(2026)
+B_BOOT <- 1000; N_PAIRS <- 1e6
+DMIN <- 0.67; DMAX <- 1.45
+r4 <- function(x) round(x, 4)
+
+flg <- tryCatch({
+  wk[, .(neg_m       = any(neg_any %in% TRUE),
+         formula_off = any(abs(ratio_lc - 1) >= 0.001, na.rm = TRUE),
+         n_sstd      = uniqueN(round(score_std, 4)),
+         n_mass      = uniqueN(round(mass_g, 1))), by = sig]
+}, error = function(e) { cat("Approach A (flags) failed:", conditionMessage(e), "\n"); NULL })
+if (is.null(flg)) {
+  sp <- split(seq_len(nrow(wk)), wk$sig)
+  flg <- data.table(sig = names(sp),
+    neg_m       = vapply(sp, function(i) any(wk$neg_any[i] %in% TRUE), logical(1)),
+    formula_off = vapply(sp, function(i) any(abs(wk$ratio_lc[i] - 1) >= 0.001, na.rm = TRUE), logical(1)),
+    n_sstd      = vapply(sp, function(i) length(unique(round(wk$score_std[i], 4))), integer(1)),
+    n_mass      = vapply(sp, function(i) length(unique(round(wk$mass_g[i], 1))), integer(1)))
+}
+d6 <- merge(d[, .(sig, cat_en, brand, group, dur, intensity, lc_sum, mass_g, n_gtin)],
+            flg, by = "sig", all.x = TRUE, sort = FALSE)
+d6[, bkey_r := brand]
+cat("step06 models:", nrow(d6), "\n")
+
+coef_s <- function(D, type, lo, hi) {
+  if (type == "declared") return(D)
+  if (type == "rescale")  return(lo + (hi - lo) * (D - DMIN) / (DMAX - DMIN))
+  pmin(pmax(D, lo), hi)
+}
+pair_rev_w <- function(a, b, w, n_pairs) {
+  n <- length(a)
+  i <- sample.int(n, n_pairs, TRUE, prob = w); j <- sample.int(n, n_pairs, TRUE, prob = w)
+  da <- a[i] - a[j]; db <- b[i] - b[j]; ok <- i != j & da != 0 & db != 0
+  mean((da * db)[ok] < 0)
+}
+tau_or_pairs <- function(a, b, w = NULL, n_pairs = N_PAIRS) {
+  if (is.null(w)) {
+    t <- tau_fast(a, b)
+    if (is.na(t)) t <- 1 - 2 * pair_rev_w(a, b, rep(1, length(a)), n_pairs)
+    return(t)
+  }
+  1 - 2 * pair_rev_w(a, b, w, n_pairs)
+}
+wmed <- function(x, w) { o <- order(x); cw <- cumsum(w[o]) / sum(w); x[o][which(cw >= 0.5)[1]] }
+brand_sp <- function(bk, a, b, w = NULL, min_models = 10, min_brands = 10) {
+  dt <- data.table(bk = bk, a = a, b = b, w = if (is.null(w)) 1 else w)
+  bb <- if (is.null(w)) dt[, .(n = .N, ma = median(a), mb = median(b)), by = bk]
+        else            dt[, .(n = .N, ma = wmed(a, w), mb = wmed(b, w)), by = bk]
+  bb <- bb[n >= min_models]
+  if (nrow(bb) >= min_brands) list(sp = cor(bb$ma, bb$mb, method = "spearman"), nb = nrow(bb))
+  else list(sp = NA_real_, nb = nrow(bb))
+}
+pooled_share <- function(cat, y, comp, w = NULL) {
+  if (is.null(w)) w <- rep(1, length(y))
+  res <- tryCatch({
+    x <- data.table(cat = cat, y = y, comp = comp, w = w)
+    x[, `:=`(y = y - sum(w * y) / sum(w), comp = comp - sum(w * comp) / sum(w)), by = cat]
+    sum(x$w * x$comp * x$y) / sum(x$w * x$y^2)
+  }, error = function(e) NA_real_)
+  if (is.na(res)) {
+    ym <- ave(w * y, cat, FUN = sum) / ave(w, cat, FUN = sum)
+    cm <- ave(w * comp, cat, FUN = sum) / ave(w, cat, FUN = sum)
+    res <- sum(w * (comp - cm) * (y - ym)) / sum(w * (y - ym)^2)
+  }
+  res
+}
+scen_summary <- function(x, ds, w = NULL, min_models = 10, n_pairs = N_PAIRS, do_total = TRUE) {
+  idx <- split(seq_len(nrow(x)), x$cat_en)
+  per <- rbindlist(lapply(names(idx), function(cc) {
+    ii <- idx[[cc]]; wi <- if (is.null(w)) NULL else w[ii]
+    s100 <- x$intensity[ii] / ds[ii]; p100 <- x$intensity[ii]
+    b1 <- brand_sp(x$bkey_r[ii], s100, p100, wi, min_models)
+    r <- data.table(cat_en = cc, n = length(ii), wsum = if (is.null(wi)) length(ii) else sum(wi),
+                    t100 = tau_or_pairs(s100, p100, wi, n_pairs), bsp100 = b1$sp, nb = b1$nb)
+    if (do_total) {
+      stot <- x$lc_sum[ii] / ds[ii]; ptot <- x$lc_sum[ii]
+      r[, `:=`(ttot = tau_or_pairs(stot, ptot, wi, n_pairs),
+               bsptot = brand_sp(x$bkey_r[ii], stot, ptot, wi, min_models)$sp)]
+    }
+    r
+  }))
+  pooled <- data.table(tau100 = weighted.mean(per$t100, per$wsum),
+                       share100 = pooled_share(x$cat_en, log(x$intensity / ds), -log(ds), w),
+                       bsp100 = weighted.mean(per$bsp100, per$nb, na.rm = TRUE))
+  pooled[, rev100 := (1 - tau100) / 2]
+  if (do_total) {
+    pooled[, `:=`(tautot = weighted.mean(per$ttot, per$wsum),
+                  sharetot = pooled_share(x$cat_en, log(x$lc_sum / ds), -log(ds), w),
+                  bsptot = weighted.mean(per$bsptot, per$nb, na.rm = TRUE))]
+    pooled[, revtot := (1 - tautot) / 2]
+  }
+  list(pooled = pooled, per = per)
+}
+scen6 <- data.table(type = c("declared", rep("rescale", 4), rep("clip", 4)),
+                    lo = c(0.67, 0.80, 0.85, 0.90, 0.95, 0.80, 0.85, 0.90, 0.95),
+                    hi = c(1.45, 1.25, 1.15, 1.10, 1.05, 1.25, 1.15, 1.10, 1.05))
+scen6[, scenario := ifelse(type == "declared", "declared_0.67_1.45", sprintf("%s_%.2f_%.2f", type, lo, hi))]
+
+f_pt <- file.path(out, "step06_scenarios_point.csv")
+if (file.exists(f_pt)) {
+  cat("step06 point estimates found; skipped.\n")
+  pt <- fread(f_pt, encoding = "UTF-8")
+  per_decl <- fread(file.path(out, "step06_declared_by_category.csv"), encoding = "UTF-8")
+} else {
+  pt_list <- list(); per_decl <- NULL
+  for (r in seq_len(nrow(scen6))) {
+    ds <- coef_s(d6$dur, scen6$type[r], scen6$lo[r], scen6$hi[r])
+    ss <- scen_summary(d6, ds)
+    pt_list[[r]] <- cbind(scen6[r, .(scenario, type, lo, hi)], ss$pooled)
+    if (scen6$type[r] == "declared") per_decl <- ss$per
+    cat("  scenario:", scen6$scenario[r], "\n")
+  }
+  pt <- rbindlist(pt_list)
+  nn <- names(pt)[vapply(pt, is.double, logical(1))]; nn <- setdiff(nn, c("lo", "hi"))
+  pt[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(pt, "step06_scenarios_point.csv")
+  nn <- names(per_decl)[vapply(per_decl, is.double, logical(1))]
+  per_decl[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(per_decl, "step06_declared_by_category.csv")
+}
+print(pt)
+
+f_bt <- file.path(out, "step06_scenarios_bootstrap.csv")
+if (file.exists(f_bt)) {
+  cat("step06 bootstrap found; skipped.\n")
+  bt6 <- fread(f_bt, encoding = "UTF-8")
+} else {
+  cat("step06 bootstrap starting (B =", B_BOOT, "; approx. 25-45 min)\n")
+  sc_bt <- scen6[type %in% c("declared", "rescale")]
+  groups6 <- unique(d6$group); idx6 <- split(seq_len(nrow(d6)), d6$group)
+  one6 <- function() {
+    gs <- sample(groups6, length(groups6), replace = TRUE)
+    ii <- unlist(idx6[gs], use.names = FALSE)
+    x <- d6[ii]
+    x[, bkey_r := paste(brand, rep(seq_along(gs), times = lengths(idx6[gs])), sep = "#")]
+    rbindlist(lapply(seq_len(nrow(sc_bt)), function(r) {
+      ds <- coef_s(x$dur, sc_bt$type[r], sc_bt$lo[r], sc_bt$hi[r])
+      p <- scen_summary(x, ds, n_pairs = 2e5, do_total = (sc_bt$type[r] == "declared"))$pooled
+      melt(cbind(scenario = sc_bt$scenario[r], p), id.vars = "scenario",
+           variable.name = "metric", value.name = "value", variable.factor = FALSE)
+    }))
+  }
+  t0 <- Sys.time()
+  bl6 <- tryCatch(rbindlist(lapply(seq_len(B_BOOT), function(b) {
+           if (b %% 100 == 0) cat("  bootstrap", b, "/", B_BOOT, "\n")
+           one6()[, rep := b] })),
+         error = function(e) { cat("Approach A (bootstrap) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(bl6)) {
+    acc <- vector("list", B_BOOT)
+    for (b in seq_len(B_BOOT)) {
+      if (b %% 100 == 0) cat("  bootstrap (approach B)", b, "/", B_BOOT, "\n")
+      acc[[b]] <- tryCatch(one6()[, rep := b], error = function(e) NULL)
+    }
+    bl6 <- rbindlist(acc)
+  }
+  cat("  bootstrap time (min):", round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), "\n")
+  ptl <- melt(pt[, !c("type", "lo", "hi")], id.vars = "scenario", variable.name = "metric",
+              value.name = "estimate", variable.factor = FALSE)
+  ci6 <- bl6[, .(ci_low = quantile(value, 0.025, na.rm = TRUE), ci_high = quantile(value, 0.975, na.rm = TRUE),
+                 n_rep = sum(!is.na(value))), by = .(scenario, metric)]
+  bt6 <- merge(ptl, ci6, by = c("scenario", "metric"))
+  bt6[, `:=`(ci_low = r4(ci_low), ci_high = r4(ci_high), B = B_BOOT, n_clusters = length(groups6))]
+  wcsv(bt6, "step06_scenarios_bootstrap.csv")
+}
+print(bt6)
+
+f_rb6 <- file.path(out, "step06_tableS4_robustness.csv")
+if (file.exists(f_rb6)) {
+  cat("step06 robustness table found; skipped.\n")
+} else {
+  top5 <- d6[, .N, by = brand][order(-N)][1:5, brand]
+  d6[, w_brand := 1 / .N, by = .(cat_en, brand)]
+  specs <- list(
+    list(lab = "Baseline (product models, as in the main analysis)", sub = TRUE,  w = NULL,   mm = 10),
+    list(lab = "GTIN-weighted",                                       sub = TRUE,  w = "n_gtin", mm = 10),
+    list(lab = "Equal weight per brand within category",              sub = TRUE,  w = "w_brand", mm = 10),
+    list(lab = "Brand threshold: at least 5 models",                  sub = TRUE,  w = NULL,   mm = 5),
+    list(lab = "Brand threshold: at least 20 models",                 sub = TRUE,  w = NULL,   mm = 20),
+    list(lab = "Excluding implied mass below 20 g or above 5,000 g",  sub = quote(mass_g >= 20 & mass_g <= 5000), w = NULL, mm = 10),
+    list(lab = "Excluding models with a negative life cycle component", sub = quote(!(neg_m %in% TRUE)), w = NULL, mm = 10),
+    list(lab = "Excluding product bundles",                           sub = quote(cat_en != "Product bundles"), w = NULL, mm = 10),
+    list(lab = "Excluding records not matching the score formula",    sub = quote(!(formula_off %in% TRUE)), w = NULL, mm = 10),
+    list(lab = "Excluding the five largest brands",                   sub = quote(!(brand %in% top5)), w = NULL, mm = 10),
+    list(lab = "All exclusions above combined",
+         sub = quote(mass_g >= 20 & mass_g <= 5000 & !(neg_m %in% TRUE) & cat_en != "Product bundles" &
+                     !(formula_off %in% TRUE)), w = NULL, mm = 10))
+  rob <- rbindlist(lapply(specs, function(sp) {
+    x <- if (isTRUE(sp$sub)) d6 else d6[eval(sp$sub)]
+    w <- if (is.null(sp$w)) NULL else x[[sp$w]]
+    res <- tryCatch(scen_summary(x, x$dur, w = w, min_models = sp$mm)$pooled,
+                    error = function(e) { cat("Approach A (robustness) failed:", sp$lab, conditionMessage(e), "\n"); NULL })
+    if (is.null(res)) res <- scen_summary(x, x$dur, w = w, min_models = sp$mm, n_pairs = 2e5)$pooled
+    cat("  robustness:", sp$lab, "\n")
+    cbind(specification = sp$lab, n_models = nrow(x), n_brands = uniqueN(x$brand), res)
+  }))
+  nn <- names(rob)[vapply(rob, is.double, logical(1))]
+  rob[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(rob, "step06_tableS4_robustness.csv")
+  print(rob)
+  wcsv(data.table(rank = 1:5, brand = top5, n_models = d6[brand %in% top5, .N, by = brand][match(top5, brand), N]),
+       "step06_top5_brands.csv")
+}
+
+tie_pairs <- function(dt) { n <- dt[, .N, by = names(dt)]$N; sum(as.numeric(n) * (n - 1) / 2) }
+ties <- rbindlist(lapply(split(seq_len(nrow(d6)), d6$cat_en), function(ii) {
+  s <- d6$intensity[ii] / d6$dur[ii]; p <- d6$intensity[ii]; n <- length(ii); tot <- n * (n - 1) / 2
+  ta <- tie_pairs(data.table(a = s)); tb <- tie_pairs(data.table(b = p)); tab <- tie_pairs(data.table(a = s, b = p))
+  data.table(cat_en = d6$cat_en[ii[1]], n_models = n, tie_share_displayed = ta / tot,
+             tie_share_physical = tb / tot, tie_share_either = (ta + tb - tab) / tot)
+}))
+ties <- rbind(ties, ties[, .(cat_en = "All categories (model-weighted)", n_models = sum(n_models),
+                             tie_share_displayed = weighted.mean(tie_share_displayed, n_models),
+                             tie_share_physical = weighted.mean(tie_share_physical, n_models),
+                             tie_share_either = weighted.mean(tie_share_either, n_models))])
+nn <- names(ties)[vapply(ties, is.double, logical(1))]; ties[, (nn) := lapply(.SD, function(v) round(v, 6)), .SDcols = nn]
+wcsv(ties, "step06_ties.csv"); print(ties)
+
+f_gap <- file.path(out, "step06_reversal_by_gap.csv")
+if (!file.exists(f_gap)) {
+  thr <- c(0, 0.05, 0.10, 0.20)
+  gap <- rbindlist(lapply(split(seq_len(nrow(d6)), d6$cat_en), function(ii) {
+    s <- d6$intensity[ii] / d6$dur[ii]; p <- d6$intensity[ii]; n <- length(ii)
+    i <- sample.int(n, N_PAIRS, TRUE); j <- sample.int(n, N_PAIRS, TRUE)
+    ds <- s[i] - s[j]; dp <- p[i] - p[j]; g <- abs(log(p[i]) - log(p[j])); ok <- i != j & ds != 0 & dp != 0
+    rbindlist(lapply(thr, function(t) {
+      k <- ok & g > log(1 + t)
+      data.table(cat_en = d6$cat_en[ii[1]], n_models = n, min_physical_gap = t,
+                 share_of_pairs = mean(k[ok]), reversed_share = mean((ds * dp)[k] < 0))
+    }))
+  }))
+  gap <- rbind(gap, gap[, .(cat_en = "All categories (model-weighted)", n_models = sum(n_models),
+                            share_of_pairs = weighted.mean(share_of_pairs, n_models),
+                            reversed_share = weighted.mean(reversed_share, n_models)), by = min_physical_gap],
+               use.names = TRUE)
+  gap[, `:=`(share_of_pairs = r4(share_of_pairs), reversed_share = r4(reversed_share))]
+  wcsv(gap, "step06_reversal_by_gap.csv"); print(gap[cat_en == "All categories (model-weighted)"])
+}
+
+cells <- d6[, .(n = .N, n_coef = uniqueN(round(dur, 4)), coef_range = max(dur) - min(dur)), by = .(brand, cat_en)]
+cc_all <- cells[n >= 2, .(n_cells = .N, share_cells_multi_coef = mean(n_coef > 1),
+                          share_models_in_multi_coef_cells = sum(n[n_coef > 1]) / sum(n),
+                          median_range_if_multi = as.numeric(median(coef_range[n_coef > 1])),
+                          max_range = max(coef_range))]
+cc_cat <- cells[n >= 2, .(n_cells = .N, share_cells_multi_coef = mean(n_coef > 1),
+                          share_models_in_multi_coef_cells = sum(n[n_coef > 1]) / sum(n),
+                          median_range_if_multi = as.numeric(median(coef_range[n_coef > 1])),
+                          max_range = max(coef_range)), by = cat_en]
+bcoef <- d6[, .(n_cat = uniqueN(cat_en), n_coef = uniqueN(round(dur, 4))), by = brand]
+cc <- rbind(cbind(cat_en = "All categories", cc_all), cc_cat, fill = TRUE)
+cc[, share_brands_multi_cat_with_multi_coef := c(bcoef[n_cat >= 2, mean(n_coef > 1)], rep(NA_real_, nrow(cc) - 1))]
+nn <- names(cc)[vapply(cc, is.double, logical(1))]; cc[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(cc, "step06_coef_consistency.csv"); print(cc)
+
+comp <- d6[, { li <- log(intensity); ld <- -log(dur); lm <- log(mass_g); ls <- li + ld
+  .(n_models = .N, corr_physical_coef = cor(li, ld), corr_mass_coef = cor(lm, ld),
+    var_log_physical = var(li), var_log_coef = var(ld), var_log_score100 = var(ls)) }, by = cat_en]
+nn <- names(comp)[vapply(comp, is.double, logical(1))]; comp[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(comp, "step06_component_corr.csv"); print(comp)
+
+conc <- d6[, { tb <- sort(table(brand), decreasing = TRUE); n <- .N
+  .(n_models = n, n_brands = length(tb), largest_brand_share = as.numeric(tb[1]) / n,
+    top5_share = sum(tb[1:min(5, length(tb))]) / n, top10_share = sum(tb[1:min(10, length(tb))]) / n) }, by = cat_en]
+tb_all <- sort(table(d6$brand), decreasing = TRUE)
+conc <- rbind(conc, data.table(cat_en = "All categories", n_models = nrow(d6), n_brands = length(tb_all),
+                               largest_brand_share = as.numeric(tb_all[1]) / nrow(d6),
+                               top5_share = sum(tb_all[1:5]) / nrow(d6), top10_share = sum(tb_all[1:10]) / nrow(d6)))
+nn <- names(conc)[vapply(conc, is.double, logical(1))]; conc[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(conc, "step06_concentration.csv"); print(conc)
+
+massq <- d6[, .(n_models = .N, p10 = q(mass_g, .1), p25 = q(mass_g, .25), p50 = q(mass_g, .5),
+                p75 = q(mass_g, .75), p90 = q(mass_g, .9), p99 = q(mass_g, .99),
+                share_above_3x_median = mean(mass_g > 3 * median(mass_g))), by = cat_en]
+nn <- names(massq)[vapply(massq, is.double, logical(1))]; massq[, (nn) := lapply(.SD, function(v) round(v, 3)), .SDcols = nn]
+wcsv(massq, "step06_mass_quantiles.csv"); print(massq)
+
+wk[, off_formula := abs(ratio_lc - 1) >= 0.001]
+fm <- data.table(item = c("gtin_retained", "off_by_0.1pct_or_more", "off_by_1pct_or_more", "off_by_5pct_or_more",
+                          "ratio_p01_if_off", "ratio_median_if_off", "ratio_p99_if_off", "models_with_any_off_gtin",
+                          "brands_with_any_off_gtin", "share_of_off_in_top5_brands"),
+                 value = c(nrow(wk), sum(wk$off_formula, na.rm = TRUE), sum(abs(wk$ratio_lc - 1) >= 0.01, na.rm = TRUE),
+                           sum(abs(wk$ratio_lc - 1) >= 0.05, na.rm = TRUE),
+                           q(wk[off_formula == TRUE, ratio_lc], .01), q(wk[off_formula == TRUE, ratio_lc], .5),
+                           q(wk[off_formula == TRUE, ratio_lc], .99), sum(d6$formula_off %in% TRUE),
+                           uniqueN(wk[off_formula == TRUE, brand]),
+                           { b <- wk[off_formula == TRUE, .N, by = brand][order(-N)]; sum(b$N[1:min(5, nrow(b))]) / sum(b$N) }))
+fm[, value := round(value, 4)]
+wcsv(fm, "step06_formula_mismatch.csv"); print(fm)
+fm_b <- wk[, .(n_gtin = .N, n_off = sum(off_formula, na.rm = TRUE)), by = brand][n_off > 0][, share_off := round(n_off / n_gtin, 4)][order(-n_off)][1:min(.N, 15)]
+wcsv(fm_b, "step06_formula_mismatch_brands.csv")
+fm_c <- merge(wk[, .(n_gtin = .N, n_off = sum(off_formula, na.rm = TRUE)), by = cat],
+              unique(d[, .(cat, cat_en)]), by = "cat", all.x = TRUE)[, share_off := round(n_off / n_gtin, 4)]
+wcsv(fm_c[, .(cat_en, n_gtin, n_off, share_off)], "step06_formula_mismatch_categories.csv")
+
+mu <- data.table(item = c("models", "models_with_more_than_one_score_per_100g", "models_with_more_than_one_mass",
+                          "max_distinct_score_per_100g_in_a_model"),
+                 value = c(nrow(d6), sum(d6$n_sstd > 1, na.rm = TRUE), sum(d6$n_mass > 1, na.rm = TRUE),
+                           max(d6$n_sstd, na.rm = TRUE)))
+wcsv(mu, "step06_model_uniqueness.csv"); print(mu)
+
+fmt3 <- function(sc, m, k = 2, mult = 1) {
+  r <- bt6[scenario == sc & metric == m]
+  if (nrow(r) == 1) sprintf(paste0("%.", k, "f [%.", k, "f, %.", k, "f]"), mult * r$estimate, mult * r$ci_low, mult * r$ci_high)
+  else { v <- pt[scenario == sc][[m]]; if (length(v) == 1 && !is.na(v)) sprintf(paste0("%.", k, "f"), mult * v) else "" }
+}
+t3n <- rbindlist(lapply(seq_len(nrow(scen6)), function(r) {
+  sc <- scen6$scenario[r]
+  data.table(method = c(declared = "Declared", rescale = "Linear rescaling", clip = "Clipping")[scen6$type[r]],
+             coefficient_range = sprintf("%.2f to %.2f", scen6$lo[r], scen6$hi[r]),
+             tau_per100 = fmt3(sc, "tau100"), reversed_pct_per100 = fmt3(sc, "rev100", 1, 100),
+             durability_share_pct_per100_pooled = fmt3(sc, "share100", 1, 100),
+             brand_spearman_per100 = fmt3(sc, "bsp100"),
+             tau_total = fmt3(sc, "tautot"), reversed_pct_total = fmt3(sc, "revtot", 1, 100),
+             durability_share_pct_total_pooled = fmt3(sc, "sharetot", 1, 100),
+             brand_spearman_total = fmt3(sc, "bsptot"))
+}))
+wcsv(t3n, "step06_table3_scenarios.csv"); print(t3n)
+
+s1o <- rd("step05_tableS1_by_category.csv")
+s1n <- Reduce(function(a, b) merge(a, b, by = "cat_en", all.x = TRUE),
+              list(s1o,
+                   per_decl[, .(cat_en, tau_total = r4(ttot), reversed_total = r4((1 - ttot) / 2), brand_spearman_total = r4(bsptot))],
+                   ties[, .(cat_en, tie_share_either)],
+                   comp[, .(cat_en, corr_physical_coef, corr_mass_coef)]))
+setorder(s1n, -n_models)
+wcsv(s1n, "step06_tableS1_by_category.csv"); print(s1n)
+
+wcsv(data.table(figure = c("Fig1", "Fig2", "Fig3"),
+                content = c("Within-category variance shares by category",
+                            "Brand ranks: physical vs displayed score per 100 g",
+                            "Lambda path of Kendall's tau")), "step06_figure_order.csv")
+cat("\nstep06 done. Output folder:", out, "\n")
+
+# ---------------------------------------------------------------------
+# step07: use-stage scaling test
+# ---------------------------------------------------------------------
+cat("\n===== step07 starting =====\n")
+set.seed(2026)
+
+use_col <- names(dt)[sn_all == "cycle_de_vie_utilisation"]
+if (!length(use_col)) use_col <- names(dt)[grepl("utilisation", sn_all) & grepl("^cycle_de_vie", sn_all)]
+if (!length(use_col)) stop("Use-stage column not found.")
+cat("Use-stage column:", use_col[1], "\n")
+w[, use_stage := to_num(dt[[use_col[1]]])]
+wk[, use_stage := w$use_stage[w$keep %in% TRUE]]
+um <- tryCatch(wk[, .(use_stage = median(use_stage)), by = sig],
+               error = function(e) { cat("Approach A (use stage) failed:", conditionMessage(e), "\n"); NULL })
+if (is.null(um)) {
+  um <- as.data.table(aggregate(use_stage ~ sig, data = as.data.frame(wk[, .(sig, use_stage)]), FUN = median))
+}
+d7 <- merge(d6[, .(sig, cat_en, brand, group, dur, intensity, lc_sum, mass_g, n_gtin, bkey_r)],
+            um, by = "sig", all.x = TRUE, sort = FALSE)
+d7[, use_share := use_stage / lc_sum]
+cat("Models with missing use stage:", sum(is.na(d7$use_stage)),
+    " sifir/negatif:", sum(d7$use_stage <= 0, na.rm = TRUE), "\n")
+
+within_slope <- function(y, x, g) {
+  res <- tryCatch({
+    z <- data.table(y = y, x = x, g = g)
+    z[, `:=`(y = y - mean(y), x = x - mean(x)), by = g]
+    b <- sum(z$x * z$y) / sum(z$x^2)
+    e <- z$y - b * z$x
+    se <- sqrt(sum(e^2) / (nrow(z) - uniqueN(z$g) - 1) / sum(z$x^2))
+    c(slope = b, se = se, r2_within = 1 - sum(e^2) / sum(z$y^2), n = nrow(z))
+  }, error = function(e) NULL)
+  if (is.null(res)) {
+    f <- lm(y ~ x + factor(g))
+    res <- c(slope = unname(coef(f)["x"]), se = unname(sqrt(diag(vcov(f)))["x"]),
+             r2_within = NA_real_, n = length(y))
+  }
+  res
+}
+tst <- d7[is.finite(use_stage) & use_stage > 0]
+tst[, `:=`(lu = log(100 * use_stage / mass_g), ld = log(dur), cell = paste(brand, cat_en, sep = "|"))]
+k1 <- rbind(
+  data.table(test = "within category", t(within_slope(tst$lu, tst$ld, tst$cat_en))),
+  data.table(test = "within brand x category", t(within_slope(tst$lu, tst$ld, tst$cell))),
+  data.table(test = "within brand x category, cells with >1 coefficient",
+             t(with(tst[, if (uniqueN(round(dur, 4)) > 1) .SD, by = cell], within_slope(lu, ld, cell)))))
+k1_cat <- tst[, as.list(within_slope(lu, ld, rep(1, .N))), by = cat_en]
+setnames(k1_cat, "cat_en", "test")
+k1 <- rbind(k1, k1_cat, fill = TRUE)
+cvs <- tst[, .(sd_log_use_per100g = sd(lu), sd_log_use_per100g_divided_by_D = sd(lu - ld)), by = cat_en]
+nn <- names(k1)[vapply(k1, is.double, logical(1))]; k1[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(k1, "step07_k1_use_stage_test.csv"); print(k1)
+nn <- names(cvs)[vapply(cvs, is.double, logical(1))]; cvs[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(cvs, "step07_k1_use_stage_dispersion.csv"); print(cvs)
+
+ush <- d7[, .(n_models = .N, use_share_of_total = sum(use_stage, na.rm = TRUE) / sum(lc_sum),
+              median_model_use_share = median(use_share, na.rm = TRUE),
+              p90_model_use_share = q(use_share, .9)), by = cat_en]
+ush <- rbind(ush, d7[, .(cat_en = "All categories", n_models = .N,
+                         use_share_of_total = sum(use_stage, na.rm = TRUE) / sum(lc_sum),
+                         median_model_use_share = median(use_share, na.rm = TRUE),
+                         p90_model_use_share = q(use_share, .9))])
+nn <- names(ush)[vapply(ush, is.double, logical(1))]; ush[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(ush, "step07_use_stage_share.csv"); print(ush)
+
+d7[, use_c := fifelse(is.finite(use_stage), use_stage, 0)]
+d7[, lc_star := (lc_sum - use_c) + use_c / dur]
+d7[, int_star := 100 * lc_star / mass_g]
+d7[, E := int_star / (intensity / dur)]
+cat("Effective divisor E range:", round(range(d7$E), 3), " median:", round(median(d7$E), 3), "\n")
+old <- scen_summary(d7, d7$dur)$pooled
+x_new <- copy(d7)[, `:=`(intensity = int_star, lc_sum = lc_star)]
+new <- tryCatch(scen_summary(x_new, x_new$E)$pooled,
+                error = function(e) { cat("Approach A (preview) failed:", conditionMessage(e), "\n"); NULL })
+if (is.null(new)) new <- scen_summary(x_new, x_new$E, n_pairs = 2e5)$pooled
+prev <- rbind(cbind(baseline = "Current (all stages divided by D)", old),
+              cbind(baseline = "Corrected (use stage already scaled by D)", new))
+nn <- names(prev)[vapply(prev, is.double, logical(1))]; prev[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(prev, "step07_corrected_baseline_preview.csv"); print(prev)
+d7[, `:=`(nonuse = lc_sum - use_c, useb = use_c / dur)]
+d7[, ratio_max := (nonuse / 0.67 + useb) / (nonuse / 1.45 + useb)]
+wcsv(data.table(item = c("E_min", "E_median", "E_max", "score_ratio_067_vs_145_median", "score_ratio_067_vs_145_min",
+                         "score_ratio_067_vs_145_max"),
+                value = r4(c(min(d7$E), median(d7$E), max(d7$E), median(d7$ratio_max),
+                             min(d7$ratio_max), max(d7$ratio_max)))),
+     "step07_effective_divisor.csv")
+cat("\nstep07 done. Output folder:", out, "\n")
+
+# ---------------------------------------------------------------------
+# step08: full analysis with use stage scaled by the coefficient
+# ---------------------------------------------------------------------
+cat("\n===== step08 starting =====\n")
+set.seed(2026)
+B_BOOT <- 1000; N_PAIRS <- 1e6
+
+d8 <- merge(d7[, .(sig, cat_en, brand, group, dur, mass_g, n_gtin, lc_sum, intensity, use_c)],
+            d[, .(sig, score_pub = score, score_std_pub = score_std)], by = "sig", sort = FALSE)
+d8[, `:=`(nonuse = lc_sum - use_c, useb = use_c / dur)]
+d8[, `:=`(L0 = nonuse + useb, S = lc_sum / dur)]
+d8[, `:=`(I0 = 100 * L0 / mass_g, S100 = 100 * S / mass_g, E = L0 / S)]
+d8[, bkey_r := brand]
+cat("step08 models:", nrow(d8), " effective divisor E range:", round(range(d8$E), 3), "\n")
+
+rq <- d8$score_std_pub / d8$S100
+eq1 <- data.table(item = c("share_within_0.1pct", "share_within_1pct", "ratio_p01", "ratio_median", "ratio_p99", "ratio_min", "ratio_max"),
+                  value = r4(c(mean(abs(rq - 1) < 0.001), mean(abs(rq - 1) < 0.01), q(rq, .01), q(rq, .5), q(rq, .99), min(rq), max(rq))))
+wcsv(eq1, "step08_eq1_published_vs_constructed.csv"); print(eq1)
+
+dec_of <- function(x) { for (k in 0:6) { ok <- abs(x * 10^k - round(x * 10^k)) < 1e-7; if (all(ok)) return(k) }; 7 }
+smp <- wk[sample.int(nrow(wk), min(2e5, nrow(wk)))]
+k_s <- tryCatch(dec_of(smp$score), error = function(e) NA); k_s100 <- tryCatch(dec_of(smp$score_std), error = function(e) NA)
+relerr <- 0.5 * 10^(-k_s) / d8$score_pub + 0.5 * 10^(-k_s100) / d8$score_std_pub
+mr <- data.table(item = c("decimals_total_score", "decimals_score_per_100g", "mass_rel_error_bound_median",
+                          "mass_rel_error_bound_p99", "mass_rel_error_bound_max"),
+                 value = c(k_s, k_s100, signif(c(median(relerr), q(relerr, .99), max(relerr)), 4)))
+wcsv(mr, "step08_mass_rounding.csv"); print(mr)
+
+spk8 <- d8[, .N, by = .(coefficient = round(dur, 2))][order(-N)][1:15][, share_models := r4(N / nrow(d8))]
+wcsv(spk8, "step08_coef_mass_points.csv"); print(spk8)
+le08 <- d8[, .(n_models = .N, share_models_le_080 = mean(dur <= 0.80 + 1e-9),
+               n_brands = uniqueN(brand),
+               share_brands_median_le_080 = { b <- .SD[, .(md = median(dur)), by = brand]; mean(b$md <= 0.80 + 1e-9) }), by = cat_en]
+le08 <- rbind(le08, d8[, .(cat_en = "All categories", n_models = .N, share_models_le_080 = mean(dur <= 0.80 + 1e-9),
+                           n_brands = uniqueN(brand),
+                           share_brands_median_le_080 = { b <- .SD[, .(md = median(dur)), by = brand]; mean(b$md <= 0.80 + 1e-9) })])
+nn <- c("share_models_le_080", "share_brands_median_le_080"); le08[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(le08, "step08_coef_le_080.csv"); print(le08)
+
+sc8 <- function(x, ds) { st <- x$nonuse / ds + x$useb; list(tot = st, p100 = 100 * st / x$mass_g) }
+gap_rev <- function(a, b, thr, n_pairs, w = NULL) {
+  n <- length(a); pr <- if (is.null(w)) NULL else w
+  i <- sample.int(n, n_pairs, TRUE, prob = pr); j <- sample.int(n, n_pairs, TRUE, prob = pr)
+  da <- a[i] - a[j]; db <- b[i] - b[j]; g <- abs(log(b[i]) - log(b[j])); ok <- i != j & da != 0 & db != 0
+  vapply(thr, function(t) { k <- ok & g > log(1 + t); if (any(k)) mean((da * db)[k] < 0) else NA_real_ }, numeric(1))
+}
+summary8 <- function(x, ds, w = NULL, min_models = 10, n_pairs = N_PAIRS, gaps = FALSE, extra = FALSE) {
+  sc <- sc8(x, ds); idx <- split(seq_len(nrow(x)), x$cat_en)
+  per <- rbindlist(lapply(names(idx), function(cc) {
+    ii <- idx[[cc]]; wi <- if (is.null(w)) NULL else w[ii]
+    s1 <- sc$p100[ii]; p1 <- x$I0[ii]; st <- sc$tot[ii]; pt <- x$L0[ii]
+    b1 <- brand_sp(x$bkey_r[ii], s1, p1, wi, min_models)
+    r <- data.table(cat_en = cc, n = length(ii), npairs = length(ii) * (length(ii) - 1) / 2,
+                    wsum = if (is.null(wi)) length(ii) else sum(wi),
+                    t100 = tau_or_pairs(s1, p1, wi, n_pairs), ttot = tau_or_pairs(st, pt, wi, n_pairs),
+                    bsp100 = b1$sp, nb = b1$nb,
+                    bsptot = brand_sp(x$bkey_r[ii], st, pt, wi, min_models)$sp)
+    if (gaps) {
+      g1 <- gap_rev(s1, p1, c(0.10, 0.20), n_pairs, wi); g2 <- gap_rev(st, pt, c(0.10, 0.20), n_pairs, wi)
+      r[, `:=`(g10_100 = g1[1], g20_100 = g1[2], g10_tot = g2[1], g20_tot = g2[2])]
+    }
+    if (extra) {
+      r[, `:=`(rev100_direct = pair_rev_w(s1, p1, rep(1, length(ii)), n_pairs),
+               bsp100_merged = brand_sp(sub("#.*$", "", x$bkey_r[ii]), s1, p1, NULL, min_models)$sp)]
+    }
+    r
+  }))
+  wm <- function(v, ww) weighted.mean(v, ww, na.rm = TRUE)
+  out1 <- data.table(tau100 = wm(per$t100, per$wsum), tautot = wm(per$ttot, per$wsum),
+                     share100 = pooled_share(x$cat_en, log(sc$p100), log(sc$p100 / x$I0), w),
+                     sharetot = pooled_share(x$cat_en, log(sc$tot), log(sc$tot / x$L0), w),
+                     bsp100 = wm(per$bsp100, per$nb), bsptot = wm(per$bsptot, per$nb),
+                     rev100_pairw = wm((1 - per$t100) / 2, per$npairs), revtot_pairw = wm((1 - per$ttot) / 2, per$npairs))
+  out1[, `:=`(rev100 = (1 - tau100) / 2, revtot = (1 - tautot) / 2)]
+  if (gaps) out1[, `:=`(g10_100 = wm(per$g10_100, per$wsum), g20_100 = wm(per$g20_100, per$wsum),
+                        g10_tot = wm(per$g10_tot, per$wsum), g20_tot = wm(per$g20_tot, per$wsum))]
+  if (extra) out1[, `:=`(rev100_direct = wm(per$rev100_direct, per$wsum), bsp100_merged = wm(per$bsp100_merged, per$nb))]
+  list(pooled = out1, per = per)
+}
+scen8 <- copy(scen6)
+
+t1_8 <- function(x, lab = NULL) x[, .(n_models = .N, n_gtin = sum(n_gtin), n_brands = uniqueN(brand),
+  median_mass_g = round(median(mass_g)), median_phys_per100g = round(median(I0), 1),
+  median_score_per100g = round(median(S100), 1), use_stage_share_pct = round(100 * sum(use_c) / sum(lc_sum), 1),
+  dur_median = round(median(dur), 2), dur_p10 = round(q(dur, .1), 2), dur_p90 = round(q(dur, .9), 2),
+  share_dur_cap = round(mean(dur >= 1.45 - 1e-6), 3), share_dur_floor = round(mean(dur <= 0.67 + 1e-6), 3),
+  share_dur_le_080 = round(mean(dur <= 0.80 + 1e-9), 3))]
+t1n <- rbind(d8[, t1_8(.SD), by = cat_en][order(-n_models)], cbind(cat_en = "All categories", t1_8(d8)))
+wcsv(t1n, "step08_table1_descriptives.csv"); print(t1n)
+
+dec8 <- function(x) {
+  z <- data.table(cat = x$cat_en, bk = x$bkey_r, ly = log(x$S), l100 = log(x$S100), lm = log(x$mass_g),
+                  li = log(x$I0), le = -log(x$E))
+  zz <- copy(z); for (cc in c("ly", "l100", "lm", "li", "le")) zz[, (cc) := get(cc) - mean(get(cc)), by = cat]
+  vy <- var(zz$ly); v1 <- var(zz$l100)
+  eta <- function(v) { y <- z[[v]]; 1 - sum((y - ave(y, z$bk))^2) / sum((y - mean(y))^2) }
+  c(tot_mass = cov(zz$lm, zz$ly) / vy, tot_phys = cov(zz$li, zz$ly) / vy, tot_coef = cov(zz$le, zz$ly) / vy,
+    p100_phys = cov(zz$li, zz$l100) / v1, p100_coef = cov(zz$le, zz$l100) / v1,
+    tot_coef_ownvar = var(zz$le) / vy, tot_coef_cov_mass = cov(zz$le, zz$lm) / vy, tot_coef_cov_phys = cov(zz$le, zz$li) / vy,
+    eta_brand_coef = eta("le"), eta_brand_phys = eta("li"), eta_brand_score100 = eta("l100"))
+}
+f_dec8 <- file.path(out, "step08_decomp_bootstrap.csv")
+if (file.exists(f_dec8)) { cat("step08 decomposition bootstrap found; skipped.\n"); dec_bt <- fread(f_dec8, encoding = "UTF-8")
+} else {
+  est8 <- dec8(d8); g8 <- unique(d8$group); ig8 <- split(seq_len(nrow(d8)), d8$group)
+  oneD <- function() { gs <- sample(g8, length(g8), TRUE); ii <- unlist(ig8[gs], use.names = FALSE)
+    x <- d8[ii]; x[, bkey_r := paste(brand, rep(seq_along(gs), times = lengths(ig8[gs])), sep = "#")]; dec8(x) }
+  btD <- tryCatch(t(replicate(B_BOOT, oneD())), error = function(e) { cat("Approach A (decomposition bootstrap) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(btD)) { btD <- matrix(NA_real_, B_BOOT, length(est8), dimnames = list(NULL, names(est8)))
+    for (b in seq_len(B_BOOT)) btD[b, ] <- tryCatch(oneD(), error = function(e) rep(NA_real_, length(est8))) }
+  dec_bt <- data.table(quantity = names(est8), estimate = r4(est8),
+                       ci_low = r4(apply(btD, 2, quantile, 0.025, na.rm = TRUE)), ci_high = r4(apply(btD, 2, quantile, 0.975, na.rm = TRUE)),
+                       B = B_BOOT, n_clusters = length(g8))
+  wcsv(dec_bt, "step08_decomp_bootstrap.csv")
+}
+print(dec_bt)
+
+f_vc8 <- file.path(out, "step08_varcomp.csv")
+if (file.exists(f_vc8)) { cat("step08 variance components found; skipped.\n"); vc8 <- fread(f_vc8, encoding = "UTF-8")
+} else {
+  vdat <- data.frame(l100 = log(d8$S100), li = log(d8$I0), le = -log(d8$E), cat = d8$cat_en, brand = d8$brand,
+                     bc = paste(d8$brand, d8$cat_en, sep = "|"))
+  vc8 <- rbindlist(lapply(c("l100", "li", "le"), function(v) {
+    dd <- data.frame(y = vdat[[v]], cat = vdat$cat, brand = vdat$brand, bc = vdat$bc)
+    res <- tryCatch({
+      fit <- lme4::lmer(y ~ 1 + (1 | cat) + (1 | brand) + (1 | bc), data = dd, REML = TRUE)
+      vc <- as.data.frame(lme4::VarCorr(fit)); msg <- fit@optinfo$conv$lme4$messages
+      data.table(variable = v, component = vc$grp, variance = vc$vcov, method = "lme4 REML",
+                 singular = lme4::isSingular(fit), convergence_message = if (is.null(msg)) "none" else paste(msg, collapse = "; "))
+    }, error = function(e) { cat("Approach A (lme4) failed:", v, conditionMessage(e), "\n"); NULL })
+    if (!is.null(res)) return(res)
+    y <- dd$y; m_c <- ave(y, dd$cat); m_bc <- ave(y, dd$bc); m_b <- ave(y - m_c, dd$brand)
+    data.table(variable = v, component = c("cat", "brand", "bc", "Residual"),
+               variance = c(var(m_c), var(m_b), max(var(m_bc - m_c - m_b), 0), var(y - m_bc)),
+               method = "moments", singular = NA, convergence_message = NA_character_)
+  }))
+  vc8[, share := r4(variance / sum(variance)), by = variable]; vc8[, variance := round(variance, 6)]
+  wcsv(vc8, "step08_varcomp.csv")
+}
+print(vc8)
+
+f_pt8 <- file.path(out, "step08_scenarios_point.csv")
+if (file.exists(f_pt8)) { cat("step08 point estimates found; skipped.\n"); pt8 <- fread(f_pt8, encoding = "UTF-8")
+  per8 <- fread(file.path(out, "step08_declared_by_category.csv"), encoding = "UTF-8")
+} else {
+  pl <- list(); per8 <- NULL
+  for (r in seq_len(nrow(scen8))) {
+    decl <- scen8$type[r] == "declared"
+    ds <- coef_s(d8$dur, scen8$type[r], scen8$lo[r], scen8$hi[r])
+    ss <- summary8(d8, ds, gaps = decl, extra = decl)
+    pl[[r]] <- cbind(scen8[r, .(scenario, type, lo, hi)], ss$pooled)
+    if (decl) per8 <- ss$per
+    cat("  scenario:", scen8$scenario[r], "\n")
+  }
+  pt8 <- rbindlist(pl, fill = TRUE)
+  nn <- setdiff(names(pt8)[vapply(pt8, is.double, logical(1))], c("lo", "hi")); pt8[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(pt8, "step08_scenarios_point.csv")
+  nn <- names(per8)[vapply(per8, is.double, logical(1))]; per8[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(per8, "step08_declared_by_category.csv")
+}
+print(pt8)
+
+f_bt8 <- file.path(out, "step08_scenarios_bootstrap.csv")
+if (file.exists(f_bt8)) { cat("step08 scenario bootstrap found; skipped.\n"); bt8 <- fread(f_bt8, encoding = "UTF-8")
+} else {
+  cat("step08 scenario bootstrap starting (B =", B_BOOT, "; approx. 20-30 min)\n")
+  g8 <- unique(d8$group); ig8 <- split(seq_len(nrow(d8)), d8$group)
+  one8 <- function() {
+    gs <- sample(g8, length(g8), TRUE); ii <- unlist(ig8[gs], use.names = FALSE)
+    x <- d8[ii]; x[, bkey_r := paste(brand, rep(seq_along(gs), times = lengths(ig8[gs])), sep = "#")]
+    rbindlist(lapply(seq_len(nrow(scen8)), function(r) {
+      decl <- scen8$type[r] == "declared"
+      p <- summary8(x, coef_s(x$dur, scen8$type[r], scen8$lo[r], scen8$hi[r]), n_pairs = 2e5, gaps = decl, extra = decl)$pooled
+      melt(cbind(scenario = scen8$scenario[r], p), id.vars = "scenario", variable.name = "metric",
+           value.name = "value", variable.factor = FALSE)
+    }), fill = TRUE)
+  }
+  t0 <- Sys.time()
+  bl8 <- tryCatch(rbindlist(lapply(seq_len(B_BOOT), function(b) {
+    if (b %% 100 == 0) cat("  bootstrap", b, "/", B_BOOT, "\n"); one8()[, rep := b] })),
+    error = function(e) { cat("Approach A (scenario bootstrap) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(bl8)) { acc <- vector("list", B_BOOT)
+    for (b in seq_len(B_BOOT)) { if (b %% 100 == 0) cat("  bootstrap (approach B)", b, "/", B_BOOT, "\n")
+      acc[[b]] <- tryCatch(one8()[, rep := b], error = function(e) NULL) }
+    bl8 <- rbindlist(acc) }
+  cat("  bootstrap time (min):", round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), "\n")
+  ptl8 <- melt(pt8[, !c("type", "lo", "hi")], id.vars = "scenario", variable.name = "metric",
+               value.name = "estimate", variable.factor = FALSE)
+  ci8 <- bl8[, .(ci_low = quantile(value, 0.025, na.rm = TRUE), ci_high = quantile(value, 0.975, na.rm = TRUE),
+                 n_rep = sum(!is.na(value))), by = .(scenario, metric)]
+  bt8 <- merge(ptl8, ci8, by = c("scenario", "metric"))
+  bt8[, `:=`(ci_low = r4(ci_low), ci_high = r4(ci_high), B = B_BOOT, n_clusters = length(g8))]
+  wcsv(bt8, "step08_scenarios_bootstrap.csv")
+}
+print(bt8[scenario == "declared_0.67_1.45"])
+
+f_loo <- file.path(out, "step08_leave_one_cluster_out.csv")
+if (file.exists(f_loo)) { cat("step08 leave-one-cluster-out found; skipped.\n"); loo <- fread(f_loo, encoding = "UTF-8")
+} else {
+  g8 <- unique(d8$group); t0 <- Sys.time()
+  loo <- rbindlist(lapply(seq_along(g8), function(k) {
+    if (k %% 25 == 0) cat("  left-out cluster", k, "/", length(g8), "\n")
+    x <- d8[group != g8[k]]
+    p <- tryCatch(summary8(x, x$dur)$pooled, error = function(e) summary8(x, x$dur, n_pairs = 2e5)$pooled)
+    cbind(cluster_left_out = g8[k], n_models_left_out = sum(d8$group == g8[k]), p[, .(tau100, rev100, share100, bsp100, tautot, revtot, bsptot)])
+  }))
+  cat("  time (min):", round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), "\n")
+  nn <- names(loo)[vapply(loo, is.double, logical(1))]; loo[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(loo, "step08_leave_one_cluster_out.csv")
+}
+loo_sum <- melt(loo[, .(tau100, rev100, share100, bsp100, tautot, revtot, bsptot)], measure.vars = 1:7,
+                variable.name = "metric")[, .(min = min(value), max = max(value)), by = metric]
+loo_who <- rbindlist(lapply(c("rev100", "share100", "bsp100", "revtot"), function(m)
+  loo[order(get(m))][c(1, .N), .(metric = m, cluster_left_out, n_models_left_out, value = get(m))]))
+wcsv(loo_sum, "step08_leave_one_cluster_out_range.csv"); wcsv(loo_who, "step08_leave_one_cluster_out_extremes.csv")
+print(loo_sum); print(loo_who)
+
+qa <- function(x) cut(frank(x, ties.method = "average") / length(x), c(0, .2, .4, .6, .8, 1), labels = FALSE)
+s1c <- d8[, { z1 <- qa(S100); z0 <- qa(I0); ls <- log(S100); li <- log(I0); le <- -log(E)
+  lt <- log(S); lm <- log(mass_g); lsd <- ls - mean(ls); ltd <- lt - mean(lt)
+  .(n_models = .N, quintile_changed = mean(z1 != z0), left_worst_quintile = mean(z0 == 5 & z1 != 5) / mean(z0 == 5),
+    coef_share_per100g = sum((le - mean(le)) * lsd) / sum(lsd^2), coef_share_total = sum((le - mean(le)) * ltd) / sum(ltd^2),
+    corr_phys_coef = cor(li, le), corr_mass_coef = cor(lm, le), use_stage_share = sum(use_c) / sum(lc_sum)) }, by = cat_en]
+brk8 <- d8[, .(n = .N, msc = median(S100), mph = median(I0), dur = median(dur)), by = .(cat_en, brand)][n >= 10]
+brk8[, `:=`(rank_displayed = frank(msc), rank_physical = frank(mph), n_brands = .N), by = cat_en]
+brk8[, rank_shift := rank_displayed - rank_physical]
+bsum8 <- brk8[, .(mean_abs_rank_shift = mean(abs(rank_shift)), max_abs_rank_shift = max(abs(rank_shift))), by = cat_en]
+s1n8 <- Reduce(function(a, b) merge(a, b, by = "cat_en", all.x = TRUE),
+               list(s1c, per8[, .(cat_en, tau100 = t100, rev100 = (1 - t100) / 2, n_brands_ranked = nb, brand_spearman_100 = bsp100,
+                                  tau_total = ttot, rev_total = (1 - ttot) / 2, brand_spearman_total = bsptot)], bsum8))
+nn <- names(s1n8)[vapply(s1n8, is.double, logical(1))]; s1n8[, (nn) := lapply(.SD, r4), .SDcols = nn]
+setorder(s1n8, -n_models); wcsv(s1n8, "step08_tableS1_by_category.csv"); print(s1n8)
+wcsv(brk8, "step08_brand_rank_shift.csv")
+br20 <- brk8[n_brands >= 20]
+s3n <- rbind(br20[order(rank_shift)][1:10][, direction := "Displayed rank closer to the low-impact end"],
+             br20[order(-rank_shift)][1:10][, direction := "Displayed rank closer to the high-impact end"])
+s3n <- s3n[, .(direction, cat_en, brand, n_model = n, dur = round(dur, 2), rank_physical, rank_displayed, n_brands, rank_shift)]
+wcsv(s3n, "step08_tableS3_brand_shifts.csv"); print(s3n)
+
+f_rb8 <- file.path(out, "step08_tableS4_robustness.csv")
+if (file.exists(f_rb8)) { cat("step08 robustness table found; skipped.\n")
+} else {
+  top5 <- d8[, .N, by = brand][order(-N)][1:5, brand]
+  d8[, w_brand := 1 / .N, by = .(cat_en, brand)]
+  d8[, mass_x3 := mass_g > 3 * median(mass_g), by = cat_en]
+  d8f <- merge(d8, d6[, .(sig, neg_m, formula_off)], by = "sig", sort = FALSE)
+  specs8 <- list(
+    list(lab = "Baseline (product models, as in the main analysis)", sub = TRUE, w = NULL, mm = 10),
+    list(lab = "GTIN-weighted", sub = TRUE, w = "n_gtin", mm = 10),
+    list(lab = "Equal weight per brand within category", sub = TRUE, w = "w_brand", mm = 10),
+    list(lab = "Brand threshold: at least 5 models", sub = TRUE, w = NULL, mm = 5),
+    list(lab = "Brand threshold: at least 20 models", sub = TRUE, w = NULL, mm = 20),
+    list(lab = "Excluding implied mass below 20 g or above 5,000 g", sub = quote(mass_g >= 20 & mass_g <= 5000), w = NULL, mm = 10),
+    list(lab = "Excluding implied mass above three times the category median", sub = quote(mass_x3 == FALSE), w = NULL, mm = 10),
+    list(lab = "Excluding models with a negative life cycle stage", sub = quote(!(neg_m %in% TRUE)), w = NULL, mm = 10),
+    list(lab = "Excluding product bundles", sub = quote(cat_en != "Product bundles"), w = NULL, mm = 10),
+    list(lab = "Excluding records not matching the score formula", sub = quote(!(formula_off %in% TRUE)), w = NULL, mm = 10),
+    list(lab = "Data restrictions above combined (all brands retained)",
+         sub = quote(mass_g >= 20 & mass_g <= 5000 & mass_x3 == FALSE & !(neg_m %in% TRUE) & cat_en != "Product bundles" & !(formula_off %in% TRUE)),
+         w = NULL, mm = 10),
+    list(lab = "Excluding the five largest brands", sub = quote(!(brand %in% top5)), w = NULL, mm = 10),
+    list(lab = "Uncorrected baseline (use stage treated as unscaled)", sub = "uncorrected", w = NULL, mm = 10))
+  rob8 <- rbindlist(lapply(specs8, function(sp) {
+    x <- if (identical(sp$sub, "uncorrected")) copy(d8f)[, `:=`(nonuse = lc_sum, useb = 0, L0 = lc_sum, I0 = intensity, E = dur)]
+         else if (isTRUE(sp$sub)) d8f else d8f[eval(sp$sub)]
+    w <- if (is.null(sp$w)) NULL else x[[sp$w]]
+    res <- tryCatch(summary8(x, x$dur, w = w, min_models = sp$mm)$pooled,
+                    error = function(e) { cat("Approach A (robustness) failed:", sp$lab, conditionMessage(e), "\n"); NULL })
+    if (is.null(res)) res <- summary8(x, x$dur, w = w, min_models = sp$mm, n_pairs = 2e5)$pooled
+    cat("  robustness:", sp$lab, "\n")
+    cbind(specification = sp$lab, n_models = nrow(x), n_brands = uniqueN(x$brand),
+          res[, .(tau100, rev100, share100, bsp100, tautot, revtot)])
+  }))
+  nn <- names(rob8)[vapply(rob8, is.double, logical(1))]; rob8[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(rob8, "step08_tableS4_robustness.csv"); print(rob8)
+  wcsv(data.table(rank = 1:5, brand = top5, n_models = d8[brand %in% top5, .N, by = brand][match(top5, brand), N]), "step08_top5_brands.csv")
+}
+
+lam8_cat <- rbindlist(lapply(seq(0, 1, by = 0.1), function(l) {
+  s1 <- sc8(d8, d8$dur^l)$p100
+  d8[, .(lambda = l, n = .N, tau = { t <- tau_fast(s1[.I], I0); if (is.na(t)) 1 - 2 * pair_rev_w(s1[.I], I0, rep(1, .N), 2e5) else t }), by = cat_en]
+}))
+lam8_pool <- lam8_cat[, .(tau = weighted.mean(tau, n)), by = lambda]
+lam8_pool[, `:=`(lo = 0.67^lambda, hi = 1.45^lambda)]
+wcsv(lam8_cat[, .(cat_en, lambda, n, tau = r4(tau))], "step08_lambda_path_by_category.csv")
+wcsv(lam8_pool[, .(lambda, lo = r4(lo), hi = r4(hi), tau = r4(tau))], "step08_lambda_path_pooled.csv"); print(lam8_pool)
+
+fmt8 <- function(sc, m, k = 2, mult = 1) {
+  r <- bt8[scenario == sc & metric == m]
+  if (nrow(r) == 1 && !is.na(r$ci_low)) sprintf(paste0("%.", k, "f [%.", k, "f, %.", k, "f]"), mult * r$estimate, mult * r$ci_low, mult * r$ci_high)
+  else { v <- pt8[scenario == sc][[m]]; if (length(v) == 1 && !is.na(v)) sprintf(paste0("%.", k, "f"), mult * v) else "" }
+}
+t3_8 <- rbindlist(lapply(seq_len(nrow(scen8)), function(r) { sc <- scen8$scenario[r]
+  data.table(method = c(declared = "Declared", rescale = "Linear rescaling", clip = "Clipping")[scen8$type[r]],
+             coefficient_range = sprintf("%.2f to %.2f", scen8$lo[r], scen8$hi[r]),
+             tau_per100 = fmt8(sc, "tau100"), reversed_pct_per100 = fmt8(sc, "rev100", 1, 100),
+             coef_share_pct_per100 = fmt8(sc, "share100", 1, 100), brand_spearman_per100 = fmt8(sc, "bsp100"),
+             tau_total = fmt8(sc, "tautot"), reversed_pct_total = fmt8(sc, "revtot", 1, 100),
+             brand_spearman_total = fmt8(sc, "bsptot")) }))
+wcsv(t3_8, "step08_table3_scenarios.csv"); print(t3_8)
+lab_d <- c(p100_coef = "Score per 100 g: durability coefficient", p100_phys = "Score per 100 g: physical impact per 100 g",
+           tot_coef = "Total score: durability coefficient", tot_phys = "Total score: physical impact per 100 g",
+           tot_mass = "Total score: garment mass", tot_coef_ownvar = "Total score: own variance of the coefficient",
+           tot_coef_cov_mass = "Total score: covariance of the coefficient with mass",
+           tot_coef_cov_phys = "Total score: covariance of the coefficient with physical impact",
+           eta_brand_coef = "Between-brand share (moments): coefficient", eta_brand_phys = "Between-brand share (moments): physical impact",
+           eta_brand_score100 = "Between-brand share (moments): score per 100 g")
+t2_8 <- dec_bt[, .(row = lab_d[quantity], value = sprintf("%.3f [%.3f, %.3f]", estimate, ci_low, ci_high))]
+t2b_8 <- vc8[, .(row = paste(variable, component, sep = ": "), value = sprintf("%.3f", share), singular, convergence_message)]
+wcsv(rbind(t2_8, t2b_8, fill = TRUE), "step08_table2_decomposition.csv"); print(t2_8); print(t2b_8)
+
+cat("\nstep08 done. Output folder:", out, "\n")
+
+# ---------------------------------------------------------------------
+# step09: bundles excluded, brand spellings merged, additional checks
+# ---------------------------------------------------------------------
+cat("\n===== step09 starting =====\n")
+set.seed(2026)
+B_BOOT <- 1000; N_PAIRS <- 1e6; SEED9 <- 2026
+
+brand_merge <- c("W.O.P WORLD OF POP" = "WOP", "HELLY HANSEN AS" = "HELLY HANSEN",
+                 "HELLY HANSEN - WORK WEAR" = "HELLY HANSEN")
+d9all <- copy(d8)
+d9all[, bn := norm_b(fix_utf8(brand))]
+d9all[bn %in% names(brand_merge), brand := brand_merge[bn]]
+d9all[, bn := NULL]
+d9all[, bkey_r := brand]
+d9all <- merge(d9all, d6[, .(sig, neg_m, formula_off)], by = "sig", all.x = TRUE, sort = FALSE)
+d9all <- merge(d9all, d[, .(sig, first_date)], by = "sig", all.x = TRUE, sort = FALSE)
+d9 <- d9all[cat_en != "Product bundles"]
+cat("step09 models:", nrow(d9), " brands:", uniqueN(d9$brand), " categories:", uniqueN(d9$cat_en),
+    " clusters:", uniqueN(d9$group), "\n")
+wcsv(data.table(item = c("models_all", "models_main", "brands_all", "brands_main", "categories_main", "clusters_main",
+                         "brands_merged_from", "gtin_main"),
+                value = c(nrow(d9all), nrow(d9), uniqueN(d9all$brand), uniqueN(d9$brand), uniqueN(d9$cat_en),
+                          uniqueN(d9$group), paste(names(brand_merge), collapse = " | "), sum(d9$n_gtin))),
+     "step09_sample.csv")
+
+per_of <- function(x) factor(ifelse(is.na(x), "missing", ifelse(x < as.IDate("2026-09-01"), "before 2026-09-01",
+                       ifelse(x < as.IDate("2026-10-01"), "2026-09-01 to 2026-09-30", "from 2026-10-01"))),
+                       levels = c("before 2026-09-01", "2026-09-01 to 2026-09-30", "from 2026-10-01", "missing"))
+d9[, period := per_of(first_date)]
+a1 <- d9[, .(n_models = .N, n_brands = uniqueN(brand), median_coef = median(dur),
+             share_le_080 = mean(dur <= 0.80 + 1e-9), share_078_080 = mean(dur >= 0.78 - 1e-9 & dur <= 0.80 + 1e-9),
+             share_081_083 = mean(dur >= 0.81 - 1e-9 & dur <= 0.83 + 1e-9),
+             share_at_067 = mean(abs(dur - 0.67) < 1e-6), share_at_132 = mean(abs(dur - 1.32) < 1e-6),
+             share_at_145 = mean(abs(dur - 1.45) < 1e-6)), by = period][order(period)]
+nn <- names(a1)[vapply(a1, is.double, logical(1))]; a1[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(a1, "step09_A1_coef_by_period.csv"); print(a1)
+a1b <- d9[dur >= 0.70 - 1e-9 & dur <= 0.90 + 1e-9, .N, by = .(coef = round(dur, 2), period)]
+a1b <- dcast(a1b, coef ~ period, value.var = "N", fill = 0)
+wcsv(a1b, "step09_A1_bunching_070_090.csv")
+a1c <- tryCatch({
+  z <- wk[, .(date, off = abs(ratio_lc - 1) >= 0.001, cat)]
+  z[, month := format(date, "%Y-%m")]
+  z[, .(n_records = .N, n_formula_off = sum(off, na.rm = TRUE)), by = month][order(month)]
+}, error = function(e) { cat("Approach A (creation date) failed:", conditionMessage(e), "\n"); NULL })
+if (is.null(a1c)) {
+  a1c <- d9all[, .(n_models = .N, n_formula_off_models = sum(formula_off %in% TRUE)),
+               by = .(month = format(first_date, "%Y-%m"))][order(month)]
+}
+wcsv(a1c, "step09_A1_records_by_month.csv"); print(a1c)
+
+k1c <- tryCatch(fread(file.path(out, "step07_k1_use_stage_test.csv"), encoding = "UTF-8"), error = function(e) NULL)
+beta_c <- if (!is.null(k1c)) setNames(pmin(pmax(k1c$slope, 0), 1.2), k1c$test) else numeric(0)
+d9[, beta := ifelse(cat_en %in% names(beta_c), beta_c[cat_en], 1)]
+wcsv(unique(d9[, .(cat_en, beta)])[order(cat_en)], "step09_A2_category_slopes_used.csv")
+
+f_a3 <- file.path(out, "step09_A3_permutation_benchmark.csv")
+if (file.exists(f_a3)) { cat("A3 found; skipped.\n"); a3 <- fread(f_a3, encoding = "UTF-8")
+} else {
+  idx9 <- split(seq_len(nrow(d9)), d9$cat_en)
+  one_perm <- function() {
+    res <- vapply(names(idx9), function(cc) {
+      ii <- idx9[[cc]]; Dp <- sample(d9$dur[ii])
+      st <- d9$nonuse[ii] / Dp + d9$useb[ii]; s1 <- 100 * st / d9$mass_g[ii]
+      c(tau_or_pairs(s1, d9$I0[ii], NULL, 2e5), tau_or_pairs(st, d9$L0[ii], NULL, 2e5))
+    }, numeric(2))
+    nw <- lengths(idx9)
+    c(rev100 = sum((1 - res[1, ]) / 2 * nw) / sum(nw), revtot = sum((1 - res[2, ]) / 2 * nw) / sum(nw))
+  }
+  pm <- tryCatch(t(replicate(100, one_perm())), error = function(e) { cat("Approach A (A3) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(pm)) { pm <- matrix(NA_real_, 100, 2, dimnames = list(NULL, c("rev100", "revtot")))
+    for (k in 1:100) pm[k, ] <- tryCatch(one_perm(), error = function(e) c(NA, NA)) }
+  a3 <- data.table(metric = colnames(pm), mean = r4(colMeans(pm, na.rm = TRUE)),
+                   p025 = r4(apply(pm, 2, quantile, 0.025, na.rm = TRUE)), p975 = r4(apply(pm, 2, quantile, 0.975, na.rm = TRUE)),
+                   n_perm = colSums(!is.na(pm)))
+  wcsv(a3, "step09_A3_permutation_benchmark.csv")
+}
+print(a3)
+
+cs <- d9[, .N, by = group][, p := N / sum(N)]
+bs <- d9[, .N, by = brand][, p := N / sum(N)]
+a4 <- data.table(item = c("clusters", "effective_clusters_1_over_sum_p2", "largest_cluster_share", "top5_cluster_share",
+                          "brands", "effective_brands_1_over_sum_p2"),
+                 value = r4(c(nrow(cs), 1 / sum(cs$p^2), max(cs$p), sum(sort(cs$p, decreasing = TRUE)[1:5]),
+                              nrow(bs), 1 / sum(bs$p^2))))
+wcsv(a4, "step09_A4_effective_clusters.csv"); print(a4)
+
+cell9 <- d9[, .(n = .N, n_coef = uniqueN(round(dur, 4)), rng = max(dur) - min(dur), md = median(dur)), by = .(cat_en, brand)]
+bm9 <- cell9[n >= 10]
+a5 <- data.table(item = c("cells_ge2_models", "share_cells_more_than_one_coef", "median_within_cell_range",
+                          "p75_within_cell_range", "brands_ge10_cells", "iqr_brand_median_coef_within_category_median",
+                          "iqr_brand_median_coef_pooled", "sd_brand_median_coef_pooled", "permitted_range"),
+                 value = r4(c(cell9[n >= 2, .N], cell9[n >= 2, mean(n_coef > 1)], cell9[n >= 2 & n_coef > 1, median(rng)],
+                              cell9[n >= 2 & n_coef > 1, q(rng, .75)], nrow(bm9),
+                              bm9[, .(iqr = IQR(md)), by = cat_en][, median(iqr)], IQR(bm9$md), sd(bm9$md), 0.78)))
+wcsv(a5, "step09_A5_coef_spread.csv"); print(a5)
+
+a6 <- d9[, .N, by = .(coefficient = round(dur, 2))][order(-N)][, share_models := r4(N / nrow(d9))]
+a6k <- a6[coefficient %in% c(0.67, 1.06, 1.32, 1.45)]
+wcsv(a6[1:15], "step09_A6_coef_mass_points.csv"); wcsv(a6k, "step09_A6_key_points.csv"); print(a6k)
+
+t1n9 <- rbind(d9[, t1_8(.SD), by = cat_en][order(-n_models)], cbind(cat_en = "All categories", t1_8(d9)))
+wcsv(t1n9, "step09_table1_descriptives.csv"); print(t1n9)
+
+f_vc9 <- file.path(out, "step09_varcomp.csv")
+if (file.exists(f_vc9)) { cat("step09 variance components found; skipped.\n"); vc9 <- fread(f_vc9, encoding = "UTF-8")
+} else {
+  vdat <- data.frame(l100 = log(d9$S100), li = log(d9$I0), le = -log(d9$E), ld = log(d9$dur), cat = d9$cat_en,
+                     brand = d9$brand, bc = paste(d9$brand, d9$cat_en, sep = "|"))
+  vc9 <- rbindlist(lapply(c("l100", "li", "le", "ld"), function(v) {
+    dd <- data.frame(y = vdat[[v]], cat = vdat$cat, brand = vdat$brand, bc = vdat$bc)
+    res <- tryCatch({
+      fit <- lme4::lmer(y ~ 1 + (1 | cat) + (1 | brand) + (1 | bc), data = dd, REML = TRUE)
+      vc <- as.data.frame(lme4::VarCorr(fit)); msg <- fit@optinfo$conv$lme4$messages
+      data.table(variable = v, component = vc$grp, variance = vc$vcov, method = "lme4 REML",
+                 singular = lme4::isSingular(fit), convergence_message = if (is.null(msg)) "none" else paste(msg, collapse = "; "))
+    }, error = function(e) { cat("Approach A (lme4) failed:", v, conditionMessage(e), "\n"); NULL })
+    if (!is.null(res)) return(res)
+    y <- dd$y; m_c <- ave(y, dd$cat); m_bc <- ave(y, dd$bc); m_b <- ave(y - m_c, dd$brand)
+    data.table(variable = v, component = c("cat", "brand", "bc", "Residual"),
+               variance = c(var(m_c), var(m_b), max(var(m_bc - m_c - m_b), 0), var(y - m_bc)),
+               method = "moments", singular = NA, convergence_message = NA_character_)
+  }))
+  vc9[, share := r4(variance / sum(variance)), by = variable]; vc9[, variance := round(variance, 6)]
+  wcsv(vc9, "step09_varcomp.csv")
+}
+print(vc9)
+
+f_pt9 <- file.path(out, "step09_scenarios_point.csv")
+if (file.exists(f_pt9)) { cat("step09 point estimates found; skipped.\n"); pt9 <- fread(f_pt9, encoding = "UTF-8")
+  per9 <- fread(file.path(out, "step09_declared_by_category.csv"), encoding = "UTF-8")
+} else {
+  pl <- list(); per9 <- NULL
+  for (r in seq_len(nrow(scen8))) {
+    decl <- scen8$type[r] == "declared"
+    ss <- summary8(d9, coef_s(d9$dur, scen8$type[r], scen8$lo[r], scen8$hi[r]), gaps = decl, extra = decl)
+    pl[[r]] <- cbind(scen8[r, .(scenario, type, lo, hi)], ss$pooled)
+    if (decl) per9 <- ss$per
+    cat("  scenario:", scen8$scenario[r], "\n")
+  }
+  pt9 <- rbindlist(pl, fill = TRUE)
+  nn <- setdiff(names(pt9)[vapply(pt9, is.double, logical(1))], c("lo", "hi")); pt9[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(pt9, "step09_scenarios_point.csv")
+  nn <- names(per9)[vapply(per9, is.double, logical(1))]; per9[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(per9, "step09_declared_by_category.csv")
+}
+print(pt9)
+
+extra9 <- function(x, n_pairs = N_PAIRS) {
+  sc <- sc8(x, x$dur); idx <- split(seq_len(nrow(x)), x$cat_en)
+  per <- rbindlist(lapply(names(idx), function(cc) {
+    ii <- idx[[cc]]; n <- length(ii)
+    i <- sample.int(n, n_pairs, TRUE); j <- sample.int(n, n_pairs, TRUE)
+    i <- ii[i]; j <- ii[j]
+    ok <- i != j & sc$p100[i] != sc$p100[j] & x$I0[i] != x$I0[j]
+    i <- i[ok]; j <- j[ok]
+    r100 <- (sc$p100[i] - sc$p100[j]) * (x$I0[i] - x$I0[j]) < 0
+    rtot <- (sc$tot[i] - sc$tot[j]) * (x$L0[i] - x$L0[j]) < 0
+    gm <- abs(log(x$mass_g[i]) - log(x$mass_g[j])); sb <- x$brand[i] == x$brand[j]
+    m10 <- gm < log(1.10); m25 <- gm < log(1.25)
+    data.table(cat_en = cc, n = n,
+               revtot_mass10 = mean(rtot[m10]), revtot_mass25 = mean(rtot[m25]), rev100_mass10 = mean(r100[m10]),
+               share_pairs_mass10 = mean(m10), share_pairs_mass25 = mean(m25),
+               rev100_same_brand = if (any(sb)) mean(r100[sb]) else NA_real_, rev100_diff_brand = mean(r100[!sb]),
+               revtot_same_brand = if (any(sb)) mean(rtot[sb]) else NA_real_, revtot_diff_brand = mean(rtot[!sb]),
+               share_pairs_same_brand = mean(sb), share_reversed100_cross_brand = sum(r100 & !sb) / max(sum(r100), 1))
+  }))
+  wm <- function(v) weighted.mean(per[[v]], per$n, na.rm = TRUE)
+  pooled <- vapply(setdiff(names(per), c("cat_en", "n")), wm, numeric(1))
+  list(pooled = pooled, per = per)
+}
+cat_share9 <- function(x) {
+  x[, { ls <- log(S100) - mean(log(S100)); lt <- log(S) - mean(log(S)); le <- -log(E) + mean(log(E))
+    .(coef_share_per100g = sum(le * ls) / sum(ls^2), coef_share_total = sum(le * lt) / sum(lt^2)) }, by = cat_en]
+}
+ex9 <- extra9(d9)
+wcsv(data.table(metric = names(ex9$pooled), estimate = r4(ex9$pooled)), "step09_extra_point.csv")
+ex9p <- copy(ex9$per); nn <- names(ex9p)[vapply(ex9p, is.double, logical(1))]; ex9p[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(ex9p, "step09_extra_by_category.csv"); print(ex9$pooled)
+
+s1c9 <- d9[, { z1 <- qa(S100); z0 <- qa(I0); li <- log(I0); le <- -log(E); lm <- log(mass_g)
+  .(n_models = .N, quintile_changed = mean(z1 != z0), left_worst_quintile = mean(z0 == 5 & z1 != 5) / mean(z0 == 5),
+    corr_phys_coef = cor(li, le), corr_mass_coef = cor(lm, le), use_stage_share = sum(use_c) / sum(lc_sum)) }, by = cat_en]
+s1c9 <- merge(s1c9, cat_share9(d9), by = "cat_en")
+brk9 <- d9[, .(n = .N, msc = median(S100), mph = median(I0), dur = median(dur)), by = .(cat_en, brand)][n >= 10]
+brk9[, `:=`(rank_displayed = frank(msc), rank_physical = frank(mph), n_brands = .N), by = cat_en]
+brk9[, rank_shift := rank_displayed - rank_physical]
+bsum9 <- brk9[, .(mean_abs_rank_shift = mean(abs(rank_shift)), max_abs_rank_shift = max(abs(rank_shift))), by = cat_en]
+slope9 <- if (!is.null(k1c)) k1c[test %in% unique(d9$cat_en), .(cat_en = test, use_slope = slope, use_slope_r2 = r2_within)] else
+  data.table(cat_en = unique(d9$cat_en), use_slope = NA_real_, use_slope_r2 = NA_real_)
+s1n9 <- Reduce(function(a, b) merge(a, b, by = "cat_en", all.x = TRUE),
+               list(s1c9, per9[, .(cat_en, tau100 = t100, rev100 = (1 - t100) / 2, n_brands_ranked = nb, brand_spearman_100 = bsp100,
+                                   tau_total = ttot, rev_total = (1 - ttot) / 2, brand_spearman_total = bsptot)], bsum9, slope9,
+                    d9[, .(n_brands = uniqueN(brand)), by = cat_en],
+                    d9[, .(share_models_ranked_brands = mean(brand %in% brk9[cat_en == .BY$cat_en, brand])), by = cat_en]))
+nn <- names(s1n9)[vapply(s1n9, is.double, logical(1))]; s1n9[, (nn) := lapply(.SD, r4), .SDcols = nn]
+setorder(s1n9, -n_models); wcsv(s1n9, "step09_tableS3_by_category.csv"); print(s1n9)
+wcsv(brk9, "step09_brand_rank_shift.csv")
+br20_9 <- brk9[n_brands >= 20]
+s4n9 <- rbind(br20_9[order(rank_shift)][1:10][, direction := "Displayed rank closer to the low-impact end"],
+              br20_9[order(-rank_shift)][1:10][, direction := "Displayed rank closer to the high-impact end"])
+s4n9 <- s4n9[, .(direction, cat_en, brand, n_model = n, dur = round(dur, 2), rank_physical, rank_displayed, n_brands, rank_shift)]
+wcsv(s4n9, "step09_tableS4_brand_shifts.csv"); print(s4n9)
+wcsv(data.table(item = c("brands_ranked_total", "models_in_ranked_brands_share"),
+                value = r4(c(nrow(brk9), mean(paste(d9$cat_en, d9$brand) %in% paste(brk9$cat_en, brk9$brand))))),
+     "step09_ranked_brand_coverage.csv")
+
+f_rb9 <- file.path(out, "step09_tableS1_robustness.csv")
+if (file.exists(f_rb9)) { cat("step09 robustness table found; skipped.\n"); rob9 <- fread(f_rb9, encoding = "UTF-8")
+} else {
+  top5 <- d9[, .N, by = brand][order(-N)][1:5, brand]
+  d9[, w_brand := 1 / .N, by = .(cat_en, brand)]
+  d9[, mass_x3 := mass_g > 3 * median(mass_g), by = cat_en]
+  specs9 <- list(
+    list(lab = "Baseline (product models, as in the main analysis)", x = "main", sub = TRUE, w = NULL, mm = 10),
+    list(lab = "GTIN-weighted", x = "main", sub = TRUE, w = "n_gtin", mm = 10),
+    list(lab = "Equal weight per brand within category", x = "main", sub = TRUE, w = "w_brand", mm = 10),
+    list(lab = "Brand threshold: at least 5 models", x = "main", sub = TRUE, w = NULL, mm = 5),
+    list(lab = "Brand threshold: at least 20 models", x = "main", sub = TRUE, w = NULL, mm = 20),
+    list(lab = "Excluding implied mass below 20 g or above 5,000 g", x = "main", sub = quote(mass_g >= 20 & mass_g <= 5000), w = NULL, mm = 10),
+    list(lab = "Excluding implied mass above three times the category median", x = "main", sub = quote(mass_x3 == FALSE), w = NULL, mm = 10),
+    list(lab = "Excluding models with a negative life cycle stage", x = "main", sub = quote(!(neg_m %in% TRUE)), w = NULL, mm = 10),
+    list(lab = "Excluding records not matching the score formula", x = "main", sub = quote(!(formula_off %in% TRUE)), w = NULL, mm = 10),
+    list(lab = "Data restrictions above combined (all brands retained)", x = "main",
+         sub = quote(mass_g >= 20 & mass_g <= 5000 & mass_x3 == FALSE & !(neg_m %in% TRUE) & !(formula_off %in% TRUE)), w = NULL, mm = 10),
+    list(lab = "Excluding the five largest brands", x = "main", sub = quote(!(brand %in% top5)), w = NULL, mm = 10),
+    list(lab = "Including product bundles", x = "all", sub = TRUE, w = NULL, mm = 10),
+    list(lab = "Use stage scaled with category-specific slopes", x = "beta", sub = TRUE, w = NULL, mm = 10),
+    list(lab = "Uncorrected baseline (use stage treated as unscaled)", x = "uncorrected", sub = TRUE, w = NULL, mm = 10))
+  rob9 <- rbindlist(lapply(specs9, function(sp) {
+    x <- switch(sp$x, main = d9, all = d9all,
+                beta = copy(d9)[, `:=`(L0 = nonuse + use_c / dur^beta)][, `:=`(I0 = 100 * L0 / mass_g, E = L0 / S)],
+                uncorrected = copy(d9)[, `:=`(nonuse = lc_sum, useb = 0, L0 = lc_sum, I0 = intensity, E = dur)])
+    if (!isTRUE(sp$sub)) x <- x[eval(sp$sub)]
+    w <- if (is.null(sp$w)) NULL else x[[sp$w]]
+    res <- tryCatch(summary8(x, x$dur, w = w, min_models = sp$mm)$pooled,
+                    error = function(e) { cat("Approach A (robustness) failed:", sp$lab, conditionMessage(e), "\n"); NULL })
+    if (is.null(res)) res <- summary8(x, x$dur, w = w, min_models = sp$mm, n_pairs = 2e5)$pooled
+    cat("  robustness:", sp$lab, "\n")
+    cbind(specification = sp$lab, n_models = nrow(x), n_brands = uniqueN(x$brand),
+          res[, .(tau100, rev100, share100, bsp100, tautot, revtot)])
+  }))
+  nn <- names(rob9)[vapply(rob9, is.double, logical(1))]; rob9[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(rob9, "step09_tableS1_robustness.csv")
+  wcsv(data.table(rank = 1:5, brand = top5, n_models = d9[brand %in% top5, .N, by = brand][match(top5, brand), N]), "step09_top5_brands.csv")
+}
+print(rob9)
+
+f_loo9 <- file.path(out, "step09_leave_one_cluster_out.csv")
+if (file.exists(f_loo9)) { cat("step09 leave-one-cluster-out found; skipped.\n"); loo9 <- fread(f_loo9, encoding = "UTF-8")
+} else {
+  g9 <- unique(d9$group); t0 <- Sys.time()
+  loo9 <- rbindlist(lapply(seq_along(g9), function(k) {
+    if (k %% 25 == 0) cat("  left-out cluster", k, "/", length(g9), "\n")
+    x <- d9[group != g9[k]]
+    p <- tryCatch(summary8(x, x$dur)$pooled, error = function(e) summary8(x, x$dur, n_pairs = 2e5)$pooled)
+    cbind(cluster_left_out = g9[k], n_models_left_out = sum(d9$group == g9[k]), p[, .(tau100, rev100, share100, bsp100, tautot, revtot, bsptot)])
+  }))
+  cat("  time (min):", round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), "\n")
+  nn <- names(loo9)[vapply(loo9, is.double, logical(1))]; loo9[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(loo9, "step09_leave_one_cluster_out.csv")
+}
+loo9_sum <- melt(loo9[, .(tau100, rev100, share100, bsp100, tautot, revtot, bsptot)], measure.vars = 1:7,
+                 variable.name = "metric")[, .(min = min(value), max = max(value)), by = metric]
+wcsv(loo9_sum, "step09_leave_one_cluster_out_range.csv"); print(loo9_sum)
+
+lam9_cat <- rbindlist(lapply(seq(0, 1, by = 0.1), function(l) {
+  s1 <- sc8(d9, d9$dur^l)$p100
+  d9[, .(lambda = l, n = .N, tau = { t <- tau_fast(s1[.I], I0); if (is.na(t)) 1 - 2 * pair_rev_w(s1[.I], I0, rep(1, .N), 2e5) else t }), by = cat_en]
+}))
+lam9_pool <- lam9_cat[, .(tau = weighted.mean(tau, n)), by = lambda]
+lam9_pool[, `:=`(lo = 0.67^lambda, hi = 1.45^lambda)]
+wcsv(lam9_cat[, .(cat_en, lambda, n, tau = r4(tau))], "step09_lambda_path_by_category.csv")
+wcsv(lam9_pool[, .(lambda, lo = r4(lo), hi = r4(hi), tau = r4(tau))], "step09_lambda_path_pooled.csv"); print(lam9_pool)
+
+f_bt9 <- file.path(out, "step09_bootstrap.csv")
+if (file.exists(f_bt9)) { cat("step09 bootstrap found; skipped.\n"); bt9 <- fread(f_bt9, encoding = "UTF-8")
+} else {
+  cat("step09 bootstrap starting (B =", B_BOOT, ", seed", SEED9, "; approx. 45-55 min)\n")
+  set.seed(SEED9)
+  g9 <- unique(d9$group); ig9 <- split(seq_len(nrow(d9)), d9$group)
+  pt_long <- function(x) {
+    dv <- dec8(x)
+    sc_l <- rbindlist(lapply(seq_len(nrow(scen8)), function(r) {
+      decl <- scen8$type[r] == "declared"
+      s <- summary8(x, coef_s(x$dur, scen8$type[r], scen8$lo[r], scen8$hi[r]), n_pairs = 2e5, gaps = decl, extra = decl)
+      z <- melt(cbind(scenario = scen8$scenario[r], s$pooled), id.vars = "scenario", variable.name = "metric",
+                value.name = "value", variable.factor = FALSE)
+      if (decl) {
+        pc <- s$per[, .(scenario = scen8$scenario[r], metric = paste0("cat_rev100|", cat_en), value = (1 - t100) / 2)]
+        z <- rbind(z, pc)
+      }
+      z
+    }), fill = TRUE)
+    ex <- extra9(x, n_pairs = 2e5)$pooled
+    cs9 <- cat_share9(x)
+    rbind(data.table(scenario = "decomposition", metric = names(dv), value = unname(dv)),
+          sc_l,
+          data.table(scenario = "declared_0.67_1.45", metric = paste0("extra|", names(ex)), value = unname(ex)),
+          data.table(scenario = "declared_0.67_1.45", metric = paste0("cat_share100|", cs9$cat_en), value = cs9$coef_share_per100g),
+          data.table(scenario = "declared_0.67_1.45", metric = paste0("cat_sharetot|", cs9$cat_en), value = cs9$coef_share_total))
+  }
+  oneB <- function() {
+    gs <- sample(g9, length(g9), TRUE); ii <- unlist(ig9[gs], use.names = FALSE)
+    x <- d9[ii]; x[, bkey_r := paste(brand, rep(seq_along(gs), times = lengths(ig9[gs])), sep = "#")]
+    pt_long(x)
+  }
+  t0 <- Sys.time()
+  bl9 <- tryCatch(rbindlist(lapply(seq_len(B_BOOT), function(b) {
+    if (b %% 50 == 0) cat("  bootstrap", b, "/", B_BOOT, " elapsed min:", round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), "\n")
+    oneB()[, rep := b] })),
+    error = function(e) { cat("Approach A (bootstrap) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(bl9)) { set.seed(SEED9); acc <- vector("list", B_BOOT)
+    for (b in seq_len(B_BOOT)) { if (b %% 50 == 0) cat("  bootstrap (approach B)", b, "/", B_BOOT, "\n")
+      acc[[b]] <- tryCatch(oneB()[, rep := b], error = function(e) NULL) }
+    bl9 <- rbindlist(acc) }
+  cat("  bootstrap time (min):", round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), "\n")
+  ci9 <- bl9[, .(ci_low = quantile(value, 0.025, na.rm = TRUE), ci_high = quantile(value, 0.975, na.rm = TRUE),
+                 n_rep = sum(!is.na(value))), by = .(scenario, metric)]
+  ptx <- rbind(data.table(scenario = "decomposition", metric = names(dec8(d9)), estimate = unname(dec8(d9))),
+               melt(pt9[, !c("type", "lo", "hi")], id.vars = "scenario", variable.name = "metric", value.name = "estimate", variable.factor = FALSE),
+               data.table(scenario = "declared_0.67_1.45", metric = paste0("cat_rev100|", per9$cat_en), estimate = (1 - per9$t100) / 2),
+               data.table(scenario = "declared_0.67_1.45", metric = paste0("extra|", names(ex9$pooled)), estimate = unname(ex9$pooled)),
+               data.table(scenario = "declared_0.67_1.45", metric = paste0("cat_share100|", s1c9$cat_en), estimate = s1c9$coef_share_per100g),
+               data.table(scenario = "declared_0.67_1.45", metric = paste0("cat_sharetot|", s1c9$cat_en), estimate = s1c9$coef_share_total))
+  bt9 <- merge(ptx, ci9, by = c("scenario", "metric"), all.x = TRUE)
+  bt9[, `:=`(estimate = r4(estimate), ci_low = r4(ci_low), ci_high = r4(ci_high), B = B_BOOT,
+             n_clusters = length(g9), seed = SEED9)]
+  wcsv(bt9, "step09_bootstrap.csv")
+}
+print(bt9[scenario %in% c("decomposition", "declared_0.67_1.45") & !grepl("^cat_", metric)])
+
+fmt9 <- function(sc, m, k = 2, mult = 1) {
+  r <- bt9[scenario == sc & metric == m]
+  if (nrow(r) == 1 && !is.na(r$ci_low)) sprintf(paste0("%.", k, "f [%.", k, "f, %.", k, "f]"), mult * r$estimate, mult * r$ci_low, mult * r$ci_high)
+  else if (nrow(r) == 1) sprintf(paste0("%.", k, "f"), mult * r$estimate) else ""
+}
+t3_9 <- rbindlist(lapply(seq_len(nrow(scen8)), function(r) { sc <- scen8$scenario[r]
+  data.table(method = c(declared = "Declared", rescale = "Linear rescaling", clip = "Clipping")[scen8$type[r]],
+             coefficient_range = sprintf("%.2f to %.2f", scen8$lo[r], scen8$hi[r]),
+             tau_per100 = fmt9(sc, "tau100"), reversed_pct_per100 = fmt9(sc, "rev100", 1, 100),
+             coef_share_pct_per100 = fmt9(sc, "share100", 1, 100), brand_spearman_per100 = fmt9(sc, "bsp100"),
+             tau_total = fmt9(sc, "tautot"), reversed_pct_total = fmt9(sc, "revtot", 1, 100),
+             brand_spearman_total = fmt9(sc, "bsptot")) }))
+wcsv(t3_9, "step09_table3_scenarios.csv"); print(t3_9)
+t2_9 <- data.table(row = lab_d[names(dec8(d9))], value = vapply(names(dec8(d9)), function(m) fmt9("decomposition", m, 3), character(1)))
+t2b_9 <- vc9[, .(row = paste(variable, component, sep = ": "), value = sprintf("%.3f", share), singular, convergence_message)]
+wcsv(rbind(t2_9, t2b_9, fill = TRUE), "step09_table2_decomposition.csv"); print(t2_9); print(t2b_9)
+ex_lab <- c("revtot_mass10", "revtot_mass25", "rev100_mass10", "share_pairs_mass10", "share_pairs_mass25",
+            "rev100_same_brand", "rev100_diff_brand", "revtot_same_brand", "revtot_diff_brand",
+            "share_pairs_same_brand", "share_reversed100_cross_brand")
+tx9 <- rbind(data.table(metric = c("g10_100", "g20_100", "g10_tot", "g20_tot", "rev100_pairw", "revtot_pairw", "bsp100_merged", "sharetot"),
+                        value = vapply(c("g10_100", "g20_100", "g10_tot", "g20_tot", "rev100_pairw", "revtot_pairw", "bsp100_merged", "sharetot"),
+                                       function(m) fmt9("declared_0.67_1.45", m, 4), character(1))),
+             data.table(metric = ex_lab, value = vapply(paste0("extra|", ex_lab), function(m) fmt9("declared_0.67_1.45", m, 4), character(1))))
+tx9[metric %in% c("share_pairs_mass10", "share_pairs_mass25", "share_pairs_same_brand"),
+    value := sprintf("%.4f", ex9$pooled[metric])]
+wcsv(tx9, "step09_extra_measures_ci.csv"); print(tx9)
+tc9 <- data.table(cat_en = s1n9$cat_en,
+                  coef_share100 = vapply(paste0("cat_share100|", s1n9$cat_en), function(m) fmt9("declared_0.67_1.45", m, 1, 100), character(1)),
+                  rev100 = vapply(paste0("cat_rev100|", s1n9$cat_en), function(m) fmt9("declared_0.67_1.45", m, 1, 100), character(1)))
+wcsv(tc9, "step09_category_ci.csv"); print(tc9)
+
+f_fig9 <- file.path(out, "step09_figures_done_v3.csv")
+if (!file.exists(f_fig9)) {
+  dec_cat9 <- d9[, { ls <- log(S100) - mean(log(S100)); li <- log(I0) - mean(log(I0)); le <- -log(E) + mean(log(E))
+    .(Physical = 100 * sum(li * ls) / sum(ls^2), Durability = 100 * sum(le * ls) / sum(ls^2)) }, by = cat_en]
+  ci_f1 <- bt9[metric %like% "^cat_share100\\|", .(cat_en = sub("^cat_share100\\|", "", metric), lo = 100 * ci_low, hi = 100 * ci_high)]
+  ci_f1 <- merge(ci_f1, dec_cat9[, .(cat_en, Durability)], by = "cat_en")
+  lev1 <- dec_cat9[order(Durability), cat_en]
+  dl9 <- melt(dec_cat9, id.vars = "cat_en", variable.name = "component", value.name = "share")
+  dl9[, cat_en := factor(cat_en, levels = lev1)]; ci_f1[, cat_en := factor(cat_en, levels = lev1)]
+  dl9[, component := factor(component, levels = c("Physical", "Durability"))]
+  p1 <- ggplot(dl9, aes(x = share, y = cat_en)) +
+    geom_col(aes(fill = component), width = 0.7) +
+    geom_errorbar(data = ci_f1, aes(xmin = lo, xmax = hi, y = cat_en), inherit.aes = FALSE, orientation = "y", width = 0.25, colour = "grey15", linewidth = 0.4) +
+    scale_x_continuous(breaks = seq(0, 100, 25), expand = expansion(mult = c(0, 0.02))) +
+    scale_fill_manual(values = c(Physical = "grey80", Durability = "#B2182B"),
+                      labels = c("Physical impact per 100 g", "Durability coefficient")) +
+    labs(x = "Covariance share in the within-category variance of the log score per 100 g (%)", y = NULL, fill = NULL) + th
+  save_fig(p1, "Fig1", 6.85, 4.4)
+  b2 <- brk9[n_brands >= 20]
+  b2[, band := factor(ifelse(dur < 1, "Below 1.00", ifelse(dur < 1.30, "1.00 to 1.29", "1.30 or above")),
+                      levels = c("Below 1.00", "1.00 to 1.29", "1.30 or above"))]
+  leg_frame <- theme(legend.background = element_rect(fill = "white", colour = "grey40", linewidth = 0.35),
+                     legend.margin = margin(6, 8, 6, 8),
+                     legend.title = element_text(size = 9, face = "bold", margin = margin(b = 5)),
+                     legend.text = element_text(size = 8.5),
+                     legend.box = "horizontal", legend.box.just = "top",
+                     legend.spacing.x = unit(0.5, "cm"))
+  leg_inside <- function(xy, just) {
+    if (utils::packageVersion("ggplot2") >= "3.5.0") {
+      theme(legend.position = "inside", legend.position.inside = xy, legend.justification = just)
+    } else {
+      theme(legend.position = xy, legend.justification = just)
+    }
+  }
+  p3 <- ggplot(b2, aes(x = rank_physical, y = rank_displayed, colour = dur, shape = band)) +
+    geom_abline(slope = 1, intercept = 0, colour = "grey60", linetype = 2) + geom_point(size = 1.3, alpha = 0.9) +
+    scale_shape_manual(values = c("Below 1.00" = 17, "1.00 to 1.29" = 1, "1.30 or above" = 16), name = "Coefficient band",
+                       guide = guide_legend(order = 2, ncol = 1, override.aes = list(size = 2.6, colour = "grey25"))) +
+    facet_wrap(~ cat_en, ncol = 3, scales = "free") + scale_x_continuous(n.breaks = 3) + scale_y_continuous(n.breaks = 3) +
+    scale_colour_gradient2(low = "#B2182B", mid = "grey85", high = "#2166AC", midpoint = 1, limits = c(0.67, 1.45),
+                           breaks = c(0.67, 0.80, 1.00, 1.20, 1.45), labels = c("0.67", "0.80", "1.00", "1.20", "1.45"),
+                           name = "Durability coefficient",
+                           guide = guide_colourbar(order = 1, direction = "vertical", barheight = unit(3.6, "cm"),
+                                                   barwidth = unit(0.45, "cm"), frame.colour = "grey40", ticks.colour = "grey20")) +
+    labs(x = "Brand rank by physical impact per 100 g (1 = lowest impact)", y = "Brand rank by displayed score per 100 g (1 = lowest score)") +
+    th + leg_frame + leg_inside(c(0.69, 0.115), c(0.5, 0.5))
+  save_fig(p3, "Fig2", 6.85, 8.6)
+  lab_cats <- unique(c(lam9_cat[lambda == 1][order(tau)][1:3, cat_en], lam9_cat[lambda == 1][which.max(tau), cat_en]))
+  grp_lev <- c("All categories (pooled)", lab_cats, "Other categories")
+  l3 <- copy(lam9_cat)[, grp := ifelse(cat_en %in% lab_cats, cat_en, "Other categories")]
+  l3 <- rbind(l3[, .(lambda, tau, cat_en, grp)], lam9_pool[, .(lambda, tau, cat_en = "pooled", grp = "All categories (pooled)")])
+  l3[, grp := factor(grp, levels = grp_lev)]
+  l3[, ord := ifelse(grp == "Other categories", 1L, ifelse(grp == "All categories (pooled)", 3L, 2L))]
+  setorder(l3, ord, cat_en, lambda)
+  col3 <- setNames(c("black", c("#D55E00", "#0072B2", "#009E73", "#CC79A7")[seq_along(lab_cats)], "grey78"), grp_lev)
+  lty3 <- setNames(c("solid", c("dashed", "dotted", "dotdash", "longdash")[seq_along(lab_cats)], "solid"), grp_lev)
+  lwd3 <- setNames(c(1.1, rep(0.75, length(lab_cats)), 0.35), grp_lev)
+  p2 <- ggplot(l3, aes(x = lambda, y = tau, group = cat_en, colour = grp, linetype = grp, linewidth = grp)) +
+    geom_line() +
+    geom_point(data = l3[grp == "All categories (pooled)"], size = 1.6, show.legend = FALSE) +
+    scale_colour_manual(values = col3, name = NULL) + scale_linetype_manual(values = lty3, name = NULL) +
+    scale_linewidth_manual(values = lwd3, name = NULL) +
+    guides(colour = guide_legend(ncol = 1, keywidth = unit(1.4, "cm")), linetype = guide_legend(ncol = 1, keywidth = unit(1.4, "cm")),
+           linewidth = guide_legend(ncol = 1, keywidth = unit(1.4, "cm"))) +
+    scale_x_continuous(breaks = c(0, 0.25, 0.5, 0.75, 1), labels = c("0", "0.25", "0.50", "0.75", "1"),
+                       expand = expansion(mult = c(0.03, 0.03)),
+                       sec.axis = sec_axis(~ ., breaks = c(0, 0.25, 0.5, 0.75, 1),
+                                           labels = c("1.00", sprintf("%.2f-%.2f", 0.67^c(0.25, 0.5, 0.75, 1), 1.45^c(0.25, 0.5, 0.75, 1))),
+                                           name = "Implied range of the durability coefficient")) +
+    labs(x = expression("Exponent " * lambda * " applied to the durability coefficient"),
+         y = "Kendall's tau with physical ranking") + th +
+    theme(axis.title.x.top = element_text(margin = margin(b = 10)), axis.text.x.top = element_text(margin = margin(b = 4)),
+          legend.background = element_rect(fill = "white", colour = "grey40", linewidth = 0.35),
+          legend.margin = margin(5, 8, 5, 6), legend.text = element_text(size = 8.5),
+          legend.key.height = unit(0.42, "cm")) +
+    leg_inside(c(0.015, 0.03), c(0, 0))
+  save_fig(p2, "Fig3", 6.85, 4.6)
+  wcsv(data.table(figure = c("Fig1", "Fig2", "Fig3"), sample = "main (bundles excluded, brand spellings merged)",
+                  fig3_labels = paste(lab_cats, collapse = "; ")), "step09_figures_done_v3.csv")
+}
+cat("\nstep09 done. Output folder:", out, "\n")
+
+# ---------------------------------------------------------------------
+# step10: jackknife, robustness rows, scenarios, pair measures, benchmarks
+# ---------------------------------------------------------------------
+cat("\n===== step10 starting =====\n")
+set.seed(2026)
+B_BOOT <- 1000; N_PAIRS <- 1e6; SEED10 <- 2026; N_PERM <- 1000
+d10 <- copy(d9)
+t10 <- Sys.time()
+tick <- function(lab) cat("  [", lab, "] elapsed min:", round(as.numeric(difftime(Sys.time(), t10, units = "mins")), 1), "\n")
+
+f101 <- file.path(out, "step10_jackknife.csv")
+if (file.exists(f101)) { cat("10.1 found; skipped.\n"); jk10 <- fread(f101, encoding = "UTF-8")
+} else {
+  full <- rob9[1]
+  mets <- c("tau100", "rev100", "share100", "bsp100", "tautot", "revtot")
+  G <- nrow(loo9)
+  jk10 <- rbindlist(lapply(mets, function(m) {
+    v <- loo9[[m]]; f <- full[[m]]; mv <- mean(v)
+    bias <- (G - 1) * (mv - f); se <- sqrt((G - 1) / G * sum((v - mv)^2))
+    data.table(metric = m, estimate = f, jk_bias = bias, jk_se = se,
+               jk_ci_low = f - bias - 1.96 * se, jk_ci_high = f - bias + 1.96 * se, n_clusters = G)
+  }))
+  bmap <- c(tau100 = "tau100", rev100 = "rev100", share100 = "share100", bsp100 = "bsp100", tautot = "tautot", revtot = "revtot")
+  bb <- bt9[scenario == "declared_0.67_1.45" & metric %in% bmap, .(metric, boot_ci_low = ci_low, boot_ci_high = ci_high)]
+  jk10 <- merge(jk10, bb, by = "metric", all.x = TRUE, sort = FALSE)
+  nn <- names(jk10)[vapply(jk10, is.double, logical(1))]; jk10[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(jk10, "step10_jackknife.csv")
+}
+print(jk10); tick("10.1")
+
+f102 <- file.path(out, "step10_tableS1_additions.csv")
+if (file.exists(f102)) { cat("10.2 found; skipped.\n"); rob10 <- fread(f102, encoding = "UTF-8")
+} else {
+  gsz <- d10[, .N, by = group][order(-N)]
+  top_g <- gsz$group[1:3]
+  ref106 <- copy(d10)[, L0 := nonuse / 1.06 + useb][, `:=`(I0 = 100 * L0 / mass_g, E = L0 / S)]
+  specs10 <- list(
+    list(lab = "Excluding the largest corporate group", x = d10[!(group %in% top_g[1])]),
+    list(lab = "Excluding the two largest corporate groups", x = d10[!(group %in% top_g[1:2])]),
+    list(lab = "Excluding the three largest corporate groups", x = d10[!(group %in% top_g[1:3])]),
+    list(lab = "Models first declared before 1 October 2026", x = d10[!is.na(first_date) & first_date < as.IDate("2026-10-01")]),
+    list(lab = "Models first declared from 1 October 2026", x = d10[!is.na(first_date) & first_date >= as.IDate("2026-10-01")]),
+    list(lab = "Excluding models with a coefficient of 0.67", x = d10[abs(dur - 0.67) > 1e-6]),
+    list(lab = "Excluding models with a coefficient of 0.80 or below", x = d10[dur > 0.80 + 1e-9]),
+    list(lab = "Reference coefficient 1.06 instead of one", x = ref106))
+  rob10 <- rbindlist(lapply(specs10, function(sp) {
+    x <- sp$x
+    res <- tryCatch(summary8(x, x$dur)$pooled,
+                    error = function(e) { cat("Approach A (10.2) failed:", sp$lab, conditionMessage(e), "\n"); NULL })
+    if (is.null(res)) res <- summary8(x, x$dur, n_pairs = 2e5)$pooled
+    cat("  robustness:", sp$lab, "\n")
+    cbind(specification = sp$lab, n_models = nrow(x), n_brands = uniqueN(x$brand),
+          res[, .(tau100, rev100, share100, bsp100, tautot, revtot)])
+  }))
+  nn <- names(rob10)[vapply(rob10, is.double, logical(1))]; rob10[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(rob10, "step10_tableS1_additions.csv")
+  wcsv(data.table(rank = 1:3, group = top_g, n_models = gsz$N[1:3], share_models = r4(gsz$N[1:3] / nrow(d10))),
+       "step10_largest_groups.csv")
+}
+print(rob10); tick("10.2")
+
+scen10 <- rbind(scen8[, .(scenario, type, lo, hi)],
+                data.table(scenario = c("rescale_1.00_1.15", "rescale_0.50_1.50"), type = "rescale",
+                           lo = c(1.00, 0.50), hi = c(1.15, 1.50)))
+pairs10 <- function(x, ds, n_pairs = N_PAIRS) {
+  sc <- sc8(x, ds); idx <- split(seq_len(nrow(x)), x$cat_en)
+  per <- rbindlist(lapply(names(idx), function(cc) {
+    ii <- idx[[cc]]; n <- length(ii)
+    i <- ii[sample.int(n, n_pairs, TRUE)]; j <- ii[sample.int(n, n_pairs, TRUE)]
+    ok <- i != j & sc$p100[i] != sc$p100[j] & x$I0[i] != x$I0[j] & sc$tot[i] != sc$tot[j] & x$L0[i] != x$L0[j]
+    i <- i[ok]; j <- j[ok]
+    r100 <- (sc$p100[i] - sc$p100[j]) * (x$I0[i] - x$I0[j]) < 0
+    rtot <- (sc$tot[i] - sc$tot[j]) * (x$L0[i] - x$L0[j]) < 0
+    m10 <- abs(log(x$mass_g[i]) - log(x$mass_g[j])) < log(1.10)
+    g100 <- abs(log(sc$p100[i]) - log(sc$p100[j])); gtot <- abs(log(sc$tot[i]) - log(sc$tot[j]))
+    p100 <- abs(log(x$I0[i]) - log(x$I0[j])); ptot <- abs(log(x$L0[i]) - log(x$L0[j]))
+    data.table(cat_en = cc, n = n,
+               rev100 = mean(r100), revtot = mean(rtot), revtot_mass10 = mean(rtot[m10]), n_pairs_mass10 = sum(m10),
+               disp_gap100_median_rev = if (any(r100)) median(exp(g100[r100]) - 1) else NA_real_,
+               disp_gap100_gt10_rev = if (any(r100)) mean(g100[r100] > log(1.10)) else NA_real_,
+               phys_gap100_median_rev = if (any(r100)) median(exp(p100[r100]) - 1) else NA_real_,
+               disp_gaptot_median_rev = if (any(rtot)) median(exp(gtot[rtot]) - 1) else NA_real_,
+               disp_gaptot_gt10_rev = if (any(rtot)) mean(gtot[rtot] > log(1.10)) else NA_real_)
+  }))
+  wm <- function(v) weighted.mean(per[[v]], per$n, na.rm = TRUE)
+  pv <- c("rev100", "revtot", "revtot_mass10", "disp_gap100_median_rev", "disp_gap100_gt10_rev",
+          "phys_gap100_median_rev", "disp_gaptot_median_rev", "disp_gaptot_gt10_rev")
+  pooled <- as.data.table(as.list(vapply(pv, wm, numeric(1))))
+  pooled[, n_pairs_mass10 := sum(per$n_pairs_mass10)]
+  pooled[, mc_se_revtot_mass10 := sqrt(revtot_mass10 * (1 - revtot_mass10) / n_pairs_mass10)]
+  list(pooled = pooled, per = per)
+}
+f103 <- file.path(out, "step10_scenarios_pairs.csv")
+if (file.exists(f103)) { cat("10.3 found; skipped.\n"); sc10 <- fread(f103, encoding = "UTF-8")
+} else {
+  set.seed(SEED10)
+  sc10 <- rbindlist(lapply(seq_len(nrow(scen10)), function(r) {
+    ds <- coef_s(d10$dur, scen10$type[r], scen10$lo[r], scen10$hi[r])
+    pr <- tryCatch(pairs10(d10, ds)$pooled,
+                   error = function(e) { cat("Approach A (10.3) failed:", conditionMessage(e), "\n"); NULL })
+    if (is.null(pr)) pr <- pairs10(d10, ds, n_pairs = 2e5)$pooled
+    s8 <- if (scen10$scenario[r] %in% pt9$scenario) pt9[scenario == scen10$scenario[r], .(tau100, share100, bsp100, tautot, bsptot)]
+          else summary8(d10, ds)$pooled[, .(tau100, share100, bsp100, tautot, bsptot)]
+    cat("  scenario:", scen10$scenario[r], "\n")
+    cbind(scen10[r], s8, pr)
+  }), fill = TRUE)
+  nn <- setdiff(names(sc10)[vapply(sc10, is.double, logical(1))], c("lo", "hi", "n_pairs_mass10"))
+  sc10[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(sc10, "step10_scenarios_pairs.csv")
+}
+print(sc10); tick("10.3")
+
+f104 <- file.path(out, "step10_permutation_benchmark.csv")
+if (file.exists(f104)) { cat("10.4 found; skipped.\n"); pm10 <- fread(f104, encoding = "UTF-8")
+} else {
+  set.seed(SEED10)
+  idx10 <- split(seq_len(nrow(d10)), d10$cat_en); nw10 <- lengths(idx10)
+  rev_of <- function(ii, Dp) {
+    st <- d10$nonuse[ii] / Dp + d10$useb[ii]; s1 <- 100 * st / d10$mass_g[ii]
+    c(tau_or_pairs(s1, d10$I0[ii], NULL, 2e5), tau_or_pairs(st, d10$L0[ii], NULL, 2e5))
+  }
+  bmed <- lapply(idx10, function(ii) { b <- d10$brand[ii]; m <- tapply(d10$dur[ii], b, median); list(b = b, m = m) })
+  perm_model <- function() {
+    res <- vapply(names(idx10), function(cc) { ii <- idx10[[cc]]; rev_of(ii, sample(d10$dur[ii])) }, numeric(2))
+    c(rev100 = sum((1 - res[1, ]) / 2 * nw10) / sum(nw10), revtot = sum((1 - res[2, ]) / 2 * nw10) / sum(nw10))
+  }
+  perm_brand <- function() {
+    res <- vapply(names(idx10), function(cc) {
+      ii <- idx10[[cc]]; bm <- bmed[[cc]]$m; b <- bmed[[cc]]$b
+      newm <- setNames(sample(as.numeric(bm)), names(bm))
+      Dp <- pmin(pmax(d10$dur[ii] * newm[b] / bm[b], 0.67), 1.45)
+      rev_of(ii, Dp) }, numeric(2))
+    c(rev100 = sum((1 - res[1, ]) / 2 * nw10) / sum(nw10), revtot = sum((1 - res[2, ]) / 2 * nw10) / sum(nw10))
+  }
+  run_perm <- function(fun, lab) {
+    pm <- tryCatch(t(replicate(N_PERM, fun())),
+                   error = function(e) { cat("Approach A (", lab, ") failed:", conditionMessage(e), "\n"); NULL })
+    if (is.null(pm)) { pm <- matrix(NA_real_, N_PERM, 2, dimnames = list(NULL, c("rev100", "revtot")))
+      for (k in seq_len(N_PERM)) pm[k, ] <- tryCatch(fun(), error = function(e) c(NA, NA)) }
+    cat("  permutation done:", lab, "\n")
+    obs <- c(rev100 = rob9$rev100[1], revtot = rob9$revtot[1])
+    data.table(benchmark = lab, metric = colnames(pm), observed = obs[colnames(pm)],
+               mean = colMeans(pm, na.rm = TRUE), p025 = apply(pm, 2, quantile, 0.025, na.rm = TRUE),
+               p975 = apply(pm, 2, quantile, 0.975, na.rm = TRUE),
+               share_perm_at_or_below_observed = vapply(colnames(pm), function(m) mean(pm[, m] <= obs[m], na.rm = TRUE), numeric(1)),
+               n_perm = colSums(!is.na(pm)))
+  }
+  pm10 <- rbind(run_perm(perm_model, "Models shuffled within category"),
+                run_perm(perm_brand, "Brand medians shuffled within category"))
+  nn <- names(pm10)[vapply(pm10, is.double, logical(1))]; pm10[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(pm10, "step10_permutation_benchmark.csv")
+}
+print(pm10); tick("10.4")
+
+f105 <- file.path(out, "step10_varcomp_fixed_category.csv")
+if (file.exists(f105)) { cat("10.5 found; skipped.\n"); vc10 <- fread(f105, encoding = "UTF-8")
+} else {
+  vd10 <- data.frame(l100 = log(d10$S100), li = log(d10$I0), le = -log(d10$E), ld = log(d10$dur),
+                     cat = factor(d10$cat_en), brand = d10$brand, bc = paste(d10$brand, d10$cat_en, sep = "|"))
+  vc10 <- rbindlist(lapply(c("l100", "li", "le", "ld"), function(v) {
+    dd <- data.frame(y = vd10[[v]], cat = vd10$cat, brand = vd10$brand, bc = vd10$bc)
+    res <- tryCatch({
+      fit <- lme4::lmer(y ~ cat + (1 | brand) + (1 | bc), data = dd, REML = TRUE)
+      vc <- as.data.frame(lme4::VarCorr(fit)); msg <- fit@optinfo$conv$lme4$messages
+      vfix <- var(as.vector(lme4::getME(fit, "X") %*% lme4::fixef(fit)))
+      data.table(variable = v, component = c("cat (fixed)", vc$grp), variance = c(vfix, vc$vcov), method = "lme4 REML",
+                 singular = lme4::isSingular(fit), convergence_message = if (is.null(msg)) "none" else paste(msg, collapse = "; "))
+    }, error = function(e) { cat("Approach A (10.5) failed:", v, conditionMessage(e), "\n"); NULL })
+    if (!is.null(res)) return(res)
+    y <- dd$y; m_c <- ave(y, dd$cat); m_bc <- ave(y, dd$bc); m_b <- ave(y - m_c, dd$brand)
+    data.table(variable = v, component = c("cat (fixed)", "brand", "bc", "Residual"),
+               variance = c(var(m_c), var(m_b), max(var(m_bc - m_c - m_b), 0), var(y - m_bc)),
+               method = "moments", singular = NA, convergence_message = NA_character_)
+  }))
+  vc10[, share_total := r4(variance / sum(variance)), by = variable]
+  vc10[, share_within_category := ifelse(component == "cat (fixed)", NA_real_,
+                                         r4(variance / sum(variance[component != "cat (fixed)"]))), by = variable]
+  vc10[, variance := round(variance, 6)]
+  wcsv(vc10, "step10_varcomp_fixed_category.csv")
+}
+print(vc10); tick("10.5")
+
+z10 <- d10[, .(cat = cat_en, ly = log(S), l100 = log(S100), lm = log(mass_g), li = log(I0), le = -log(E))]
+for (cc in c("ly", "l100", "lm", "li", "le")) z10[, (cc) := get(cc) - mean(get(cc)), by = cat]
+cm_tot <- cov(z10[, .(lm, li, le)]) / var(z10$ly)
+cm_100 <- cov(z10[, .(li, le)]) / var(z10$l100)
+cov10 <- rbind(data.table(score = "total", component = rownames(cm_tot), as.data.table(cm_tot)),
+               data.table(score = "per_100g", component = rownames(cm_100), lm = NA_real_, as.data.table(cm_100)), fill = TRUE)
+nn <- c("lm", "li", "le"); cov10[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(cov10, "step10_covariance_matrix.csv"); print(cov10)
+
+f107 <- file.path(out, "step10_stage_benchmark.csv")
+if (file.exists(f107)) { cat("10.7 found; skipped.\n"); stg10 <- fread(f107, encoding = "UTF-8")
+} else {
+  st_names <- sub("^cycle_de_vie_", "", sn_all[match(lc_cols, names(dt))])
+  keep_i <- which(w$keep %in% TRUE)
+  sm <- tryCatch({
+    z <- data.table(sig = wk$sig)
+    for (k in seq_along(lc_cols)) set(z, j = st_names[k], value = to_num(dt[[lc_cols[k]]])[keep_i])
+    z[, lapply(.SD, median, na.rm = TRUE), by = sig]
+  }, error = function(e) { cat("Approach A (stages) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(sm)) {
+    first_i <- keep_i[!duplicated(wk$sig)]
+    sm <- data.table(sig = wk$sig[!duplicated(wk$sig)])
+    for (k in seq_along(lc_cols)) set(sm, j = st_names[k], value = to_num(dt[[lc_cols[k]]])[first_i])
+  }
+  x <- merge(d10[, .(sig, cat_en, mass_g, dur, nonuse, useb, L0, I0, S, S100)], sm, by = "sig", sort = FALSE)
+  use_nm <- st_names[grepl("utilisation", st_names)]
+  idx7 <- split(seq_len(nrow(x)), x$cat_en); nw7 <- lengths(idx7)
+  stg10 <- rbindlist(lapply(st_names, function(s) {
+    v <- if (s %in% use_nm) x$useb else x[[s]]
+    v[!is.finite(v)] <- 0
+    t100 <- 100 * v / x$mass_g
+    res <- vapply(names(idx7), function(cc) {
+      ii <- idx7[[cc]]; mdn <- median(t100[ii])
+      I0k <- pmax(x$I0[ii] - t100[ii] + mdn, 1e-9); L0k <- I0k * x$mass_g[ii] / 100
+      c(tau_or_pairs(I0k, x$I0[ii], NULL, 2e5), tau_or_pairs(L0k, x$L0[ii], NULL, 2e5))
+    }, numeric(2))
+    data.table(stage = s, share_of_physical = sum(v) / sum(x$L0),
+               rev100 = sum((1 - res[1, ]) / 2 * nw7) / sum(nw7), revtot = sum((1 - res[2, ]) / 2 * nw7) / sum(nw7))
+  }))
+  stg10 <- rbind(stg10, data.table(stage = "durability coefficient (declared)", share_of_physical = NA_real_,
+                                   rev100 = rob9$rev100[1], revtot = rob9$revtot[1]))
+  nn <- names(stg10)[vapply(stg10, is.double, logical(1))]; stg10[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(stg10, "step10_stage_benchmark.csv")
+  cmp <- tryCatch({
+    ss <- sample(keep_i, min(2e5, length(keep_i)))
+    csum <- if (length(comp_cols)) Reduce(`+`, lapply(comp_cols, function(v) { a <- to_num(dt[[v]])[ss]; a[!is.finite(a)] <- 0; a })) else rep(0, length(ss))
+    rbindlist(lapply(seq_along(lc_cols), function(k) { a <- to_num(dt[[lc_cols[k]]])[ss]
+      data.table(stage = st_names[k], cor_with_complements = suppressWarnings(cor(a, csum, use = "complete.obs")),
+                 share_stage_ge_complements = mean(a >= csum - 1e-6, na.rm = TRUE),
+                 median_stage_minus_complements = median(a - csum, na.rm = TRUE)) }))
+  }, error = function(e) data.table(stage = "check failed", cor_with_complements = NA_real_,
+                                    share_stage_ge_complements = NA_real_, median_stage_minus_complements = NA_real_))
+  nn <- names(cmp)[vapply(cmp, is.double, logical(1))]; cmp[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(cmp, "step10_complements_check.csv"); print(cmp)
+}
+print(stg10); tick("10.7")
+
+f108 <- file.path(out, "step10_brand_rank_intervals.csv")
+if (file.exists(f108)) { cat("10.8 found; skipped.\n"); bri10 <- fread(f108, encoding = "UTF-8")
+} else {
+  set.seed(SEED10)
+  cells <- brk9[n_brands >= 20, .(cat_en, brand)]
+  x8 <- merge(d10[, .(cat_en, brand, S100, I0)], cells, by = c("cat_en", "brand"))
+  x8[, cell := paste(cat_en, brand, sep = "|")]
+  ic <- split(seq_len(nrow(x8)), x8$cell)
+  cell_cat <- sub("\\|.*$", "", names(ic))
+  oneR <- function() {
+    ii <- unlist(lapply(ic, function(v) v[sample.int(length(v), length(v), TRUE)]), use.names = FALSE)
+    z <- x8[ii, .(msc = median(S100), mph = median(I0)), by = .(cat_en, cell)]
+    z[, rs := frank(msc) - frank(mph), by = cat_en]
+    z$rs[match(names(ic), z$cell)]
+  }
+  rmat <- tryCatch(vapply(seq_len(B_BOOT), function(b) oneR(), numeric(length(ic))),
+                   error = function(e) { cat("Approach A (10.8) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(rmat)) { rmat <- matrix(NA_real_, length(ic), B_BOOT)
+    for (b in seq_len(B_BOOT)) rmat[, b] <- tryCatch(oneR(), error = function(e) rep(NA_real_, length(ic))) }
+  bri10 <- data.table(cell = names(ic), cat_en = cell_cat, brand = sub("^[^|]*\\|", "", names(ic)),
+                      rs_p025 = apply(rmat, 1, quantile, 0.025, na.rm = TRUE), rs_p975 = apply(rmat, 1, quantile, 0.975, na.rm = TRUE),
+                      share_same_sign = NA_real_)
+  bri10 <- merge(bri10, brk9[, .(cat_en, brand, n_model = n, rank_shift, n_brands)], by = c("cat_en", "brand"))
+  sgn <- sign(bri10$rank_shift); k <- match(bri10$cell, names(ic))
+  bri10[, share_same_sign := r4(vapply(seq_len(.N), function(r) mean(sign(rmat[k[r], ]) == sgn[r], na.rm = TRUE), numeric(1)))]
+  bri10[, in_tableS4 := paste(cat_en, brand) %in% paste(s4n9$cat_en, s4n9$brand)]
+  bri10[, cell := NULL]; bri10[, B := B_BOOT]
+  wcsv(bri10[order(cat_en, rank_shift)], "step10_brand_rank_intervals.csv")
+}
+print(bri10[in_tableS4 == TRUE]); tick("10.8")
+
+rq10 <- if (is.numeric(wk[["dur"]])) wk[["dur"]] else rep(d10$dur, d10$n_gtin)
+rd10 <- data.table(item = c("records", "share_two_decimals", "distinct_values", "records_at_1.45", "records_1.440_to_1.449_not_1.45",
+                            "models_at_1.45", "models_share_at_1.45"),
+                   value = c(length(rq10), r4(mean(abs(rq10 * 100 - round(rq10 * 100)) < 1e-6)), uniqueN(round(rq10, 6)),
+                             sum(abs(rq10 - 1.45) < 1e-6), sum(rq10 >= 1.44 - 1e-9 & rq10 < 1.45 - 1e-6 & abs(rq10 * 100 - round(rq10 * 100)) > 1e-6),
+                             d10[abs(dur - 1.45) < 1e-6, .N], r4(d10[, mean(abs(dur - 1.45) < 1e-6)])))
+wcsv(rd10, "step10_coef_rounding.csv"); print(rd10)
+
+cat("\nstep10 done. Total min:", round(as.numeric(difftime(Sys.time(), t10, units = "mins")), 1), " Output folder:", out, "\n")
+
+# ---------------------------------------------------------------------
+# step11: wild cluster bootstrap-t, category-mean position, pair measures, Table S4, missing intervals
+# ---------------------------------------------------------------------
+cat("\n===== step11 starting =====\n")
+set.seed(2026)
+B_BOOT <- 1000; N_PAIRS <- 1e6; SEED11 <- 2026
+d11 <- copy(d9)
+t11 <- Sys.time()
+tick11 <- function(lab) cat("  [", lab, "] elapsed min:", round(as.numeric(difftime(Sys.time(), t11, units = "mins")), 1), "\n")
+
+f111 <- file.path(out, "step11_table2_wild_jackknife.csv")
+if (file.exists(f111)) { cat("11.1 found; skipped.\n"); wj11 <- fread(f111, encoding = "UTF-8")
+} else {
+  z <- d11[, .(cat = cat_en, g = group, ly = log(S), l100 = log(S100), lm = log(mass_g), li = log(I0), le = -log(E))]
+  for (cc in c("ly", "l100", "lm", "li", "le")) z[, (cc) := get(cc) - mean(get(cc)), by = cat]
+  specs <- list(tot_mass = c("lm", "ly"), tot_phys = c("li", "ly"), tot_coef = c("le", "ly"),
+                p100_phys = c("li", "l100"), p100_coef = c("le", "l100"))
+  webb <- c(-sqrt(1.5), -1, -sqrt(0.5), sqrt(0.5), 1, sqrt(1.5))
+  gid <- as.integer(factor(z$g)); G <- max(gid); N <- nrow(z)
+  cadj <- G / (G - 1) * (N - 1) / (N - 1)
+  wild_one <- function(x, y) {
+    syy <- sum(y^2); b <- sum(x * y) / syy; u <- x - b * y
+    s_g <- as.numeric(rowsum(y * u, gid)); syy_g <- as.numeric(rowsum(y^2, gid))
+    se <- sqrt(cadj * sum(s_g^2)) / syy
+    set.seed(SEED11)
+    V <- matrix(sample(webb, G * B_BOOT, TRUE), G, B_BOOT)
+    db <- colSums(V * s_g) / syy
+    sc <- V * s_g - outer(syy_g, db)
+    se_b <- sqrt(cadj * colSums(sc^2)) / syy
+    tb <- db / se_b
+    c(estimate = b, se_cv1 = se, wild_ci_low = b - quantile(tb, 0.975, names = FALSE) * se,
+      wild_ci_high = b - quantile(tb, 0.025, names = FALSE) * se)
+  }
+  wres <- tryCatch(rbindlist(lapply(names(specs), function(k) {
+    s <- specs[[k]]; cbind(data.table(quantity = k), as.data.table(as.list(wild_one(z[[s[1]]], z[[s[2]]])))) })),
+    error = function(e) { cat("Approach A (wild) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(wres)) {
+    wres <- rbindlist(lapply(names(specs), function(k) {
+      s <- specs[[k]]; x <- z[[s[1]]]; y <- z[[s[2]]]; syy <- sum(y^2); b <- sum(x * y) / syy; u <- x - b * y
+      s_g <- as.numeric(rowsum(y * u, gid)); syy_g <- as.numeric(rowsum(y^2, gid)); se <- sqrt(cadj * sum(s_g^2)) / syy
+      set.seed(SEED11); tb <- numeric(B_BOOT)
+      for (r in seq_len(B_BOOT)) { v <- sample(webb, G, TRUE); d1 <- sum(v * s_g) / syy
+        tb[r] <- d1 / (sqrt(cadj * sum((v * s_g - d1 * syy_g)^2)) / syy) }
+      data.table(quantity = k, estimate = b, se_cv1 = se, wild_ci_low = b - quantile(tb, 0.975, names = FALSE) * se,
+                 wild_ci_high = b - quantile(tb, 0.025, names = FALSE) * se) }))
+  }
+  gs <- unique(d11$group); full <- dec8(d11)
+  jk <- tryCatch(t(vapply(gs, function(gg) dec8(d11[group != gg]), numeric(length(full)))),
+                 error = function(e) { cat("Approach A (jackknife) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(jk)) { jk <- matrix(NA_real_, length(gs), length(full), dimnames = list(NULL, names(full)))
+    for (k in seq_along(gs)) jk[k, ] <- tryCatch(dec8(d11[group != gs[k]]), error = function(e) rep(NA_real_, length(full))) }
+  Gj <- nrow(jk); mj <- colMeans(jk, na.rm = TRUE)
+  bias <- (Gj - 1) * (mj - full); sej <- sqrt((Gj - 1) / Gj * colSums(sweep(jk, 2, mj)^2, na.rm = TRUE))
+  jkt <- data.table(quantity = names(full), jk_bias = bias, jk_se = sej, jk_ci_low = full - bias - 1.96 * sej,
+                    jk_ci_high = full - bias + 1.96 * sej)
+  bb <- bt9[scenario == "decomposition", .(quantity = metric, boot_ci_low = ci_low, boot_ci_high = ci_high)]
+  wj11 <- Reduce(function(a, b) merge(a, b, by = "quantity", all = TRUE), list(wres, jkt, bb))
+  nn <- names(wj11)[vapply(wj11, is.double, logical(1))]; wj11[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wj11[, `:=`(B = B_BOOT, clusters = G)]
+  wcsv(wj11, "step11_table2_wild_jackknife.csv")
+}
+print(wj11); tick11("11.1")
+
+pos11 <- d11[, .(n = .N, below_phys = mean(I0 < mean(I0)), below_disp = mean(S100 < mean(S100)),
+                 changed = mean((I0 < mean(I0)) != (S100 < mean(S100))),
+                 below_to_above = mean(I0 < mean(I0) & S100 >= mean(S100)),
+                 above_to_below = mean(I0 >= mean(I0) & S100 < mean(S100)),
+                 changed_median_rule = mean((I0 < median(I0)) != (S100 < median(S100)))), by = cat_en]
+pos11 <- rbind(pos11, pos11[, c(list(cat_en = "All categories (weighted by models)", n = sum(n)),
+                                lapply(.SD, function(v) weighted.mean(v, n))), .SDcols = -c("cat_en", "n")])
+nn <- names(pos11)[vapply(pos11, is.double, logical(1))]; pos11[, (nn) := lapply(.SD, r4), .SDcols = nn]
+wcsv(pos11, "step11_category_mean_position.csv"); print(pos11); tick11("11.2")
+
+f113 <- file.path(out, "step11_pairs_by_category.csv")
+if (file.exists(f113)) { cat("11.3 found; skipped.\n"); pc11 <- fread(f113, encoding = "UTF-8")
+} else {
+  set.seed(SEED11)
+  pairs11 <- function(x, n_pairs = N_PAIRS) {
+    idx <- split(seq_len(nrow(x)), x$cat_en)
+    rbindlist(lapply(names(idx), function(cc) {
+      ii <- idx[[cc]]; n <- length(ii)
+      i <- ii[sample.int(n, n_pairs, TRUE)]; j <- ii[sample.int(n, n_pairs, TRUE)]
+      ok <- i != j & x$S100[i] != x$S100[j] & x$I0[i] != x$I0[j] & x$S[i] != x$S[j] & x$L0[i] != x$L0[j]
+      i <- i[ok]; j <- j[ok]
+      r100 <- (x$S100[i] - x$S100[j]) * (x$I0[i] - x$I0[j]) < 0
+      rtot <- (x$S[i] - x$S[j]) * (x$L0[i] - x$L0[j]) < 0
+      g100 <- abs(log(x$S100[i] / x$S100[j])); gtot <- abs(log(x$S[i] / x$S[j]))
+      m10 <- abs(log(x$mass_g[i] / x$mass_g[j])) < log(1.10); sb <- x$brand[i] == x$brand[j]
+      p_m10 <- mean(rtot[m10])
+      data.table(cat_en = cc, n_models = n, pairs_used = length(i),
+                 gap100_median_all = median(exp(g100) - 1), gap100_gt10_all = mean(g100 > log(1.1)),
+                 gaptot_median_all = median(exp(gtot) - 1), gaptot_gt10_all = mean(gtot > log(1.1)),
+                 gap100_median_rev = median(exp(g100[r100]) - 1), gap100_gt10_rev = mean(g100[r100] > log(1.1)),
+                 gaptot_median_rev = median(exp(gtot[rtot]) - 1), gaptot_gt10_rev = mean(gtot[rtot] > log(1.1)),
+                 n_pairs_mass10 = sum(m10), revtot_mass10 = p_m10, mc_se_revtot_mass10 = sqrt(p_m10 * (1 - p_m10) / sum(m10)),
+                 rev100_mass10_same_brand = if (any(m10 & sb)) mean(r100[m10 & sb]) else NA_real_,
+                 rev100_mass10_diff_brand = mean(r100[m10 & !sb]),
+                 revtot_mass10_same_brand = if (any(m10 & sb)) mean(rtot[m10 & sb]) else NA_real_,
+                 revtot_mass10_diff_brand = mean(rtot[m10 & !sb]),
+                 n_pairs_mass10_same_brand = sum(m10 & sb))
+    }))
+  }
+  pc11 <- tryCatch(pairs11(d11), error = function(e) { cat("Approach A (11.3) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(pc11)) pc11 <- pairs11(d11, n_pairs = 2e5)
+  vv <- setdiff(names(pc11), c("cat_en", "n_models", "pairs_used", "n_pairs_mass10", "n_pairs_mass10_same_brand"))
+  pool <- c(list(cat_en = "All categories (weighted by models)", n_models = sum(pc11$n_models), pairs_used = sum(pc11$pairs_used)),
+            lapply(setNames(vv, vv), function(v) weighted.mean(pc11[[v]], pc11$n_models, na.rm = TRUE)))
+  pool$n_pairs_mass10 <- sum(pc11$n_pairs_mass10); pool$n_pairs_mass10_same_brand <- sum(pc11$n_pairs_mass10_same_brand)
+  pool$mc_se_revtot_mass10 <- sqrt(pool$revtot_mass10 * (1 - pool$revtot_mass10) / pool$n_pairs_mass10)
+  pc11 <- rbind(pc11, as.data.table(pool), fill = TRUE)
+  nn <- setdiff(names(pc11)[vapply(pc11, is.double, logical(1))], c("n_pairs_mass10", "n_pairs_mass10_same_brand", "pairs_used"))
+  pc11[, (nn) := lapply(.SD, function(v) signif(v, 4)), .SDcols = nn]
+  wcsv(pc11, "step11_pairs_by_category.csv")
+}
+print(pc11); tick11("11.3")
+
+f114 <- file.path(out, "step11_integer_scores.csv")
+if (file.exists(f114)) { cat("11.4 found; skipped.\n"); int11 <- fread(f114, encoding = "UTF-8")
+} else {
+  set.seed(SEED11)
+  int_one <- function(x, n_pairs = N_PAIRS) {
+    idx <- split(seq_len(nrow(x)), x$cat_en)
+    per <- rbindlist(lapply(names(idx), function(cc) {
+      ii <- idx[[cc]]; n <- length(ii)
+      i <- ii[sample.int(n, n_pairs, TRUE)]; j <- ii[sample.int(n, n_pairs, TRUE)]
+      ok <- i != j & x$I0[i] != x$I0[j] & x$L0[i] != x$L0[j]; i <- i[ok]; j <- j[ok]
+      a <- x$S100[i] - x$S100[j]; ar <- round(x$S100[i]) - round(x$S100[j]); p <- x$I0[i] - x$I0[j]
+      t <- x$S[i] - x$S[j]; tr <- round(x$S[i]) - round(x$S[j]); q <- x$L0[i] - x$L0[j]
+      data.table(cat_en = cc, n = n,
+                 rev100_exact = mean(a * p < 0), rev100_integer = mean(ar * p < 0), tie100_integer = mean(ar == 0),
+                 revtot_exact = mean(t * q < 0), revtot_integer = mean(tr * q < 0), tietot_integer = mean(tr == 0))
+    }))
+    c(list(cat_en = "All categories (weighted by models)", n = sum(per$n)),
+      lapply(per[, -c("cat_en", "n")], function(v) weighted.mean(v, per$n)))
+  }
+  int11 <- tryCatch(as.data.table(int_one(d11)), error = function(e) { cat("Approach A (11.4) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(int11)) int11 <- as.data.table(int_one(d11, 2e5))
+  nn <- names(int11)[vapply(int11, is.double, logical(1))]; int11[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(int11, "step11_integer_scores.csv")
+}
+print(int11); tick11("11.4")
+
+f115 <- file.path(out, "step11_slope_by_category.csv")
+if (file.exists(f115)) { cat("11.5 found; skipped.\n"); slc11 <- fread(f115, encoding = "UTF-8")
+} else {
+  xb <- copy(d11)[, L0 := nonuse + use_c / dur^beta][, `:=`(I0 = 100 * L0 / mass_g, E = L0 / S)]
+  sb <- tryCatch(summary8(xb, xb$dur)$per, error = function(e) summary8(xb, xb$dur, n_pairs = 2e5)$per)
+  slc11 <- merge(per9[, .(cat_en, tau100_base = t100, tautot_base = ttot)],
+                 sb[, .(cat_en, tau100_slope = t100, tautot_slope = ttot)], by = "cat_en")
+  slc11 <- merge(slc11, unique(d11[, .(cat_en, beta)]), by = "cat_en")
+  slc11[, `:=`(rev100_base = (1 - tau100_base) / 2, rev100_slope = (1 - tau100_slope) / 2)]
+  nn <- names(slc11)[vapply(slc11, is.double, logical(1))]; slc11[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  wcsv(slc11[order(beta)], "step11_slope_by_category.csv")
+}
+print(slc11); tick11("11.5")
+
+bri <- tryCatch(fread(file.path(out, "step10_brand_rank_intervals.csv"), encoding = "UTF-8"),
+                error = function(e) NULL)
+if (is.null(bri)) bri <- brk9[n_brands >= 20, .(cat_en, brand, n_model = n, rank_shift, n_brands,
+                                                rs_p025 = NA_real_, rs_p975 = NA_real_)]
+b20 <- merge(bri[n_model >= 20], brk9[, .(cat_en, brand, dur = round(dur, 2), rank_physical, rank_displayed)],
+             by = c("cat_en", "brand"))
+s4_20 <- rbind(b20[order(rank_shift)][1:10][, direction := "Displayed rank closer to the low-impact end"],
+               b20[order(-rank_shift)][1:10][, direction := "Displayed rank closer to the high-impact end"])
+s4_20 <- s4_20[, .(direction, cat_en, brand, n_model, dur, rank_physical, rank_displayed, n_brands, rank_shift, rs_p025, rs_p975)]
+wcsv(s4_20, "step11_tableS4_min20.csv"); print(s4_20); tick11("11.6")
+
+f117 <- file.path(out, "step11_table3_missing_ci.csv")
+if (file.exists(f117)) { cat("11.7 found; skipped.\n"); mc11 <- fread(f117, encoding = "UTF-8")
+} else {
+  cat("11.7 bootstrap starting (B =", B_BOOT, "; approx. 25-35 min)\n")
+  scn <- rbind(scen8[, .(scenario, type, lo, hi)], data.table(scenario = "rescale_1.00_1.15", type = "rescale", lo = 1.00, hi = 1.15))
+  m10_all <- function(x, n_pairs) {
+    idx <- split(seq_len(nrow(x)), x$cat_en)
+    Ds <- lapply(seq_len(nrow(scn)), function(r) coef_s(x$dur, scn$type[r], scn$lo[r], scn$hi[r]))
+    acc <- matrix(NA_real_, length(idx), nrow(scn)); nw <- lengths(idx)
+    for (k in seq_along(idx)) {
+      ii <- idx[[k]]; n <- length(ii)
+      i <- ii[sample.int(n, n_pairs, TRUE)]; j <- ii[sample.int(n, n_pairs, TRUE)]
+      ok <- i != j & abs(log(x$mass_g[i] / x$mass_g[j])) < log(1.10) & x$L0[i] != x$L0[j]; i <- i[ok]; j <- j[ok]
+      q <- x$L0[i] - x$L0[j]
+      for (r in seq_len(nrow(scn))) { D <- Ds[[r]]; t <- (x$nonuse[i] / D[i] + x$useb[i]) - (x$nonuse[j] / D[j] + x$useb[j])
+        acc[k, r] <- if (length(q)) mean(t * q < 0) else NA_real_ }
+    }
+    setNames(colSums(acc * nw, na.rm = TRUE) / sum(nw[!is.na(acc[, 1])]), scn$scenario)
+  }
+  one_stat <- function(x, n_pairs = 2e5) {
+    s <- summary8(x, coef_s(x$dur, "rescale", 1.00, 1.15), n_pairs = n_pairs)$pooled
+    c(unlist(s[, .(tau100, rev100, share100, bsp100, tautot, revtot, bsptot)]), m10 = m10_all(x, n_pairs))
+  }
+  set.seed(SEED11)
+  g9 <- unique(d11$group); ig9 <- split(seq_len(nrow(d11)), d11$group)
+  oneB11 <- function() { gs <- sample(g9, length(g9), TRUE); ii <- unlist(ig9[gs], use.names = FALSE)
+    x <- d11[ii]; x[, bkey_r := paste(brand, rep(seq_along(gs), times = lengths(ig9[gs])), sep = "#")]; one_stat(x) }
+  t0 <- Sys.time()
+  bm <- tryCatch(t(vapply(seq_len(B_BOOT), function(b) {
+    if (b %% 50 == 0) cat("  bootstrap", b, "/", B_BOOT, " elapsed min:", round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), "\n")
+    oneB11() }, numeric(7 + nrow(scn)))),
+    error = function(e) { cat("Approach A (11.7) failed:", conditionMessage(e), "\n"); NULL })
+  if (is.null(bm)) { set.seed(SEED11); bm <- matrix(NA_real_, B_BOOT, 7 + nrow(scn))
+    for (b in seq_len(B_BOOT)) { if (b %% 50 == 0) cat("  bootstrap (approach B)", b, "\n")
+      bm[b, ] <- tryCatch(oneB11(), error = function(e) rep(NA_real_, 7 + nrow(scn))) } }
+  cat("  bootstrap time (min):", round(as.numeric(difftime(Sys.time(), t0, units = "mins")), 1), "\n")
+  set.seed(SEED11); est <- one_stat(d11, n_pairs = N_PAIRS)
+  mc11 <- data.table(quantity = names(est), estimate = est,
+                     ci_low = apply(bm, 2, quantile, 0.025, na.rm = TRUE), ci_high = apply(bm, 2, quantile, 0.975, na.rm = TRUE),
+                     n_rep = colSums(!is.na(bm)))
+  mc11[, part := ifelse(grepl("^m10", quantity), "revtot_mass10 by scenario", "rescale_1.00_1.15 (all measures)")]
+  nn <- c("estimate", "ci_low", "ci_high"); mc11[, (nn) := lapply(.SD, r4), .SDcols = nn]
+  mc11[, `:=`(B = B_BOOT, seed = SEED11, clusters = length(g9))]
+  wcsv(mc11, "step11_table3_missing_ci.csv")
+}
+print(mc11); tick11("11.7")
+
+cat("\nstep11 done. Total min:", round(as.numeric(difftime(Sys.time(), t11, units = "mins")), 1), " Output folder:", out, "\n")
+
